@@ -106,22 +106,53 @@ def _reconstruccion_por_sensor():
     return out
 
 
-def _equipo():
-    """Make/Model EXIF real, leído SIEMPRE del proyecto RGB (nunca del
-    térmico, forzado a Model=ZH20T sin importar la cámara real — ver
-    docstring del módulo)."""
-    images_json = "processing/rgb_odm/images.json"
-    if not os.path.isfile(images_json):
-        return None
-    with open(images_json) as f:
-        imgs = json.load(f)
-    if not imgs:
-        return None
-    make = (imgs[0].get("camera_make") or "").strip()
-    model = (imgs[0].get("camera_model") or "").strip()
+def _format_equipo(make, model):
+    make = (make or "").strip()
+    model = (model or "").strip()
     if not make and not model:
         return None
     return EQUIPO_POR_MODEL.get(model, f"{make} {model}".strip())
+
+
+def _equipo_desde_images_json(path):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            imgs = json.load(f)
+    except Exception:
+        return None
+    if not imgs or not isinstance(imgs, list) or not isinstance(imgs[0], dict):
+        return None
+    return _format_equipo(imgs[0].get("camera_make"), imgs[0].get("camera_model"))
+
+
+def _equipo():
+    """Make/Model EXIF real. Prioriza el proyecto RGB (sin tags reescritos);
+    en misiones thermal-only hace fallback a thermal_native_odm/images.json y,
+    si tampoco existe o no trae cámara, a .raptor_thermal_meta.json
+    (sensor_profile.make + sensor_profile.model)."""
+    for images_json in (
+        "processing/rgb_odm/images.json",
+        "processing/thermal_native_odm/images.json",
+    ):
+        eq = _equipo_desde_images_json(images_json)
+        if eq:
+            return eq
+
+    meta_path = "processing/thermal_native_odm/.raptor_thermal_meta.json"
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            sp = meta.get("sensor_profile") if isinstance(meta, dict) else None
+            if isinstance(sp, dict):
+                eq = _format_equipo(sp.get("make"), sp.get("model"))
+                if eq:
+                    return eq
+        except Exception:
+            pass
+    return None
 
 
 def _haversine_m(lon1, lat1, lon2, lat2):
@@ -259,6 +290,7 @@ def main():
         "calidad": _calidad(recon_pct_min, solape_p50, velocidad_media),
     }
 
+    os.makedirs(os.path.dirname(OUT_PATH) or ".", exist_ok=True)
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         json.dump(resultado, f, ensure_ascii=False, indent=2)
     try:

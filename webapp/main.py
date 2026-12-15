@@ -53,6 +53,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core import thermal_sensors
 from core.runner import PipelineRun, activate_mission, deactivate_mission, normalize_mode, parse_progress_events
 from core.scan import RUNS_ROOT, sanitize_mission_name, scan_existing_runs
 from core.thermal_params import resolve_thermal_params
@@ -242,26 +243,57 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 # clasifica acá para poder decirle al usuario QUÉ subió realmente (y qué le
 # falta) antes de arrancar, en vez de que se entere por un error de ODM.
 MS_BANDS = ("G", "R", "RE", "NIR")
+_THERMAL_HEADER_CACHE_MAX = 50_000
+_THERMAL_HEADER_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
-def classify_files(names):
+def _is_thermal_cached(full_path: str) -> bool:
+    try:
+        st = os.stat(full_path)
+    except OSError:
+        return False
+    key = (str(full_path), st.st_size, st.st_mtime_ns)
+    cached = _THERMAL_HEADER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = bool(thermal_sensors.is_thermal_image(full_path))
+    if len(_THERMAL_HEADER_CACHE) >= _THERMAL_HEADER_CACHE_MAX:
+        _THERMAL_HEADER_CACHE.clear()
+    _THERMAL_HEADER_CACHE[key] = result
+    return result
+
+
+def classify_files(names, base_dir=None):
     counts = {"rgb": 0, "thermal": 0, "ms": 0, "dband": 0, "otros": 0}
     # Por banda además del total: ODM necesita las 4 de CADA captura, así que
     # el total por sí solo no dice si el vuelo está completo (ver
     # _incomplete_captures).
     counts["ms_bands"] = {b: 0 for b in MS_BANDS}
+    check_non_dirp = base_dir is not None and thermal_sensors.non_dirp_enabled()
+    base_dir_str = str(base_dir) if base_dir is not None else ""
     for n in names:
-        u = n.upper()
-        if u.endswith("_T.JPG") or u.endswith("_T.JPEG") or u.endswith("_T.TIF") or u.endswith("_T.TIFF"):
+        bname = os.path.basename(n)
+        u = bname.upper()
+        stem, dot, _ext = u.rpartition(".")
+        if dot and stem.endswith("_MASK"):
+            counts["otros"] += 1
+        elif u.endswith(("_T.JPG", "_T.JPEG", "_T.TIF", "_T.TIFF")):
             counts["thermal"] += 1
-        elif "_MS_" in u and (u.endswith(".TIF") or u.endswith(".TIFF")):
+        elif "_MS_" in u and u.endswith((".TIF", ".TIFF")):
             counts["ms"] += 1
             banda = u.rsplit("_MS_", 1)[1].split(".")[0]
             if banda in counts["ms_bands"]:
                 counts["ms_bands"][banda] += 1
-        elif u.endswith("_D.JPG") or u.endswith("_D.JPEG"):
+        elif u.endswith(("_D.JPG", "_D.JPEG")):
             counts["dband"] += 1
-        elif u.endswith((".JPG", ".JPEG", ".TIF", ".TIFF", ".PNG")):
+        elif u.endswith(("_V.JPG", "_V.JPEG", "_W.JPG", "_W.JPEG", "_Z.JPG", "_Z.JPEG")):
+            counts["rgb"] += 1
+        elif u.endswith((".JPG", ".JPEG", ".TIF", ".TIFF")):
+            if check_non_dirp and _is_thermal_cached(os.path.join(base_dir_str, n)):
+                counts["thermal"] += 1
+            else:
+                counts["rgb"] += 1
+        elif u.endswith(".PNG"):
             counts["rgb"] += 1
         else:
             counts["otros"] += 1
@@ -281,7 +313,7 @@ def _incomplete_captures(names):
     """
     capturas = {}
     for n in names:
-        u = n.upper()
+        u = os.path.basename(n).upper()
         if "_MS_" not in u or not u.endswith(".TIF"):
             continue
         prefijo, banda = u.rsplit("_MS_", 1)
@@ -292,14 +324,15 @@ def _incomplete_captures(names):
 
 
 def _listdir_names(d: Path):
-    """Nombres de archivo (sin ruta) bajo `d`, usando `iter_source_files` para
+    """Rutas relativas bajo `d`, usando `iter_source_files` para
     aplicar exactamente la misma poda de subcarpetas auxiliares
     (`audiovisual`, `panoramicas`, `videos`, `calib`) que `setup-data*.sh`.
     Preserva symlinks de nivel 1 creados por `import_local()`.
     Nota: las subidas directas vía `/api/upload` llegan aplanadas por
     `basename` en `raw/<kind>/`, por lo que esa vía no conserva subcarpetas.
     """
-    return [os.path.basename(p) for p in iter_source_files(d)]
+    d_str = str(d)
+    return [os.path.relpath(p, d_str) for p in iter_source_files(d)]
 
 
 def _link_one_folder(dest_dir: Path, src_root: str) -> str:
@@ -679,7 +712,10 @@ def mission_status(mission: str):
     tipo real de archivo), qué reconstrucciones ODM ya existen (para ofrecer
     reusarlas) y en qué quedó la última corrida."""
     safe, mission_dir = _mission_dir(mission)
-    uploads = {k: classify_files(_listdir_names(mission_dir / "raw" / k)) for k in UPLOAD_KINDS}
+    uploads = {
+        k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
+        for k in UPLOAD_KINDS
+    }
     tiles_ready = (mission_dir / "tiles" / "bounds.json").exists()
     running = bool(_state and not _state.done and _state.mission_name == safe)
     last_run = None
@@ -808,7 +844,7 @@ def import_browse(path: str = ""):
     except OSError as exc:
         raise HTTPException(400, f"no se pudo leer «{path}»: {exc}")
     for e in subdirs:
-        hint = classify_files(_quick_hint_names(e.path))
+        hint = classify_files(_quick_hint_names(e.path), base_dir=e.path)
         entries.append(
             {
                 "name": e.name,
@@ -837,9 +873,10 @@ def _quick_hint_names(path, max_files=800, max_dirs=60):
     reconocer un vuelo real, que rara vez pasa de un puñado de subcarpetas."""
     names = []
     dirs_seen = 0
-    for _root, _dirs, files in os.walk(path):
+    path_str = str(path)
+    for root, _dirs, files in os.walk(path_str):
         dirs_seen += 1
-        names.extend(files)
+        names.extend(os.path.relpath(os.path.join(root, f), path_str) for f in files)
         if len(names) >= max_files or dirs_seen >= max_dirs:
             break
     return names
@@ -880,7 +917,7 @@ def import_local(mission: str, kind: str = Form(...), host_path: str = Form(...)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     entry = _add_import_folder(dest_dir, src_root)
 
-    uploads = classify_files(_listdir_names(dest_dir))
+    uploads = classify_files(_listdir_names(dest_dir), base_dir=dest_dir)
     return {"ok": True, "mission": safe, "kind": kind, "entry": entry, "uploads": uploads}
 
 
@@ -899,7 +936,7 @@ def import_remove(mission: str, kind: str = Form(...), name: str = Form(...)):
     if not entry.is_symlink():
         raise HTTPException(404, "esa carpeta no está agregada")
     entry.unlink()
-    return {"ok": True, "uploads": classify_files(_listdir_names(dest_dir))}
+    return {"ok": True, "uploads": classify_files(_listdir_names(dest_dir), base_dir=dest_dir)}
 
 
 @app.post("/api/missions/{mission}/clear-uploads")
@@ -1293,7 +1330,10 @@ def quality_estimate(
     por_sensor = None
     if n_photos is None:
         _safe, mission_dir = _mission_dir(mission)
-        uploads = {k: classify_files(_listdir_names(mission_dir / "raw" / k)) for k in UPLOAD_KINDS}
+        uploads = {
+            k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
+            for k in UPLOAD_KINDS
+        }
         n_photos = 0
         rgb = th = ms = 0
         if mode != "none":
@@ -1354,7 +1394,10 @@ def quality_estimate(
 @app.post("/api/missions/{mission}/validate")
 def validate_mission(mission: str, mode: str = Form(...), has_multispectral: bool = Form(False)):
     _safe, mission_dir = _mission_dir(mission)
-    uploads = {k: classify_files(_listdir_names(mission_dir / "raw" / k)) for k in UPLOAD_KINDS}
+    uploads = {
+        k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
+        for k in UPLOAD_KINDS
+    }
     errors = _validate(mode, has_multispectral, uploads)
     return {"ok": not errors, "errors": errors}
 
@@ -1395,7 +1438,10 @@ async def start_mission(
             raise HTTPException(400, f"Parámetros térmicos inválidos: {exc}")
 
         safe, mission_dir = _mission_dir(mission, create=True)
-        uploads = {k: classify_files(_listdir_names(mission_dir / "raw" / k)) for k in UPLOAD_KINDS}
+        uploads = {
+            k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
+            for k in UPLOAD_KINDS
+        }
         has_rgb = uploads["rgb_thermal"]["rgb"] > 0
         has_thermal = uploads["rgb_thermal"]["thermal"] > 0
         norm_mode = normalize_mode(mode)
@@ -1469,7 +1515,7 @@ async def events(mission: str):
         if hasattr(state, "mission_dir") and state.mission_dir:
             rt_dir = state.mission_dir / "raw" / "rgb_thermal"
             if rt_dir.exists():
-                c = classify_files(_listdir_names(rt_dir))
+                c = classify_files(_listdir_names(rt_dir), base_dir=rt_dir)
                 if c["total"] > 0:
                     has_rgb = c["rgb"] > 0
                     has_thermal = c["thermal"] > 0

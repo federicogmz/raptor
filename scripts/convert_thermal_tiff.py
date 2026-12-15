@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-Convierte R-JPEG térmicos → GeoTIFF Float32 con valores de temperatura (°C).
+Convierte imágenes térmicas (DJI DIRP, FLIR R-JPEG APP1 o TIFF radiométrico)
+→ GeoTIFF Float32 con valores de temperatura (°C).
 
-Usa el binario dji_irp del DJI Thermal SDK v1.8 para extraer los datos
-radiométricos en formato float32 crudo, y los envuelve en GeoTIFF.
+- ``dji_dirp``: usa el binario ``dji_irp`` del DJI Thermal SDK v1.8.
+- ``flir_rjpeg_native``: decodifica ``RawThermalImage`` + constantes Planck vía ``exiftool``.
+- ``radiometric_tiff``: normaliza TIFF ``uint16`` (centi-Kelvin / deci-Kelvin) o
+  ``Float32``/``Float64`` a GeoTIFF ``Float32 °C`` preservando EXIF/XMP.
 """
 
-import glob
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
+
 import numpy as np
 from osgeo import gdal
 
@@ -35,19 +40,16 @@ from core.thermal_params import (  # noqa: E402
     resolve_thermal_params,
     run_dji_irp_extract,
 )
+from core.thermal_sensors import (  # noqa: E402
+    BACKEND_DJI_DIRP,
+    BACKEND_FLIR_RJPEG,
+    BACKEND_RADIOMETRIC_TIFF,
+    VALID_BACKENDS,
+    detect_thermal_backend,
+    extract_flir_temperature_c,
+    is_thermal_image,
+)
 
-# Cada imagen es una llamada a dji_irp + exiftool sobre su propio archivo
-# temporal (tempfile.NamedTemporaryFile ya genera un nombre único por
-# llamada) y escribe a su propio .tif — no hay estado compartido entre
-# conversiones, así que paralelizar es directo. dji_irp es liviano por
-# imagen (0.33 MP el sensor térmico) comparado con el band alignment de ODM,
-# así que safe_concurrency(0.33) en la práctica no acota mucho más que los
-# núcleos reales — pero usa la MISMA cuenta memory-aware que el resto del
-# pipeline (no cpu_count() a secas) para que MAX_CONCURRENCY sea una sola
-# perilla consistente en todos lados, y para que docker/entrypoint.sh pueda
-# repartir un presupuesto compartido cuando esto corre EN PARALELO con
-# prepare-multispectral (ver la preparación en paralelo más abajo) sin que
-# cada stream pida lo suyo sin saber del otro.
 _override = os.environ.get("MAX_CONCURRENCY")
 NPROCS = safe_concurrency(0.33, override=int(_override) if _override else None)
 
@@ -62,17 +64,15 @@ HUMIDITY = SIATA_HUMIDITY
 DISTANCE = SIATA_DISTANCE
 REFLECTION = SIATA_REFLECTION
 
-
 # Dimensiones nominales de imagen (512x640 estándar; 1024x1280 si se usa super-resolución)
 IMAGE_HEIGHT = 512
 IMAGE_WIDTH = 640
-
 
 _build_dji_irp_cmd = build_dji_irp_cmd
 
 
 def _jpeg_size(path):
-    """(ancho, alto) del R-JPEG leyendo solo la cabecera."""
+    """(ancho, alto) de la imagen leyendo solo la cabecera."""
     ds = gdal.Open(path)
     try:
         return ds.RasterXSize, ds.RasterYSize
@@ -81,13 +81,7 @@ def _jpeg_size(path):
 
 
 def thermal_size(src_jpg, n_floats):
-    """Resolución del arreglo radiométrico de un R-JPEG.
-
-    En los R-JPEG de DJI el stream JPEG suele estar a la misma resolución que
-    el sensor térmico (640x512 estándar, o 1280x1024 en super-resolución).
-    Se comprueba contra la cantidad real de floats que devolvió dji_irp antes
-    de usarlas: si no cuadran, el reshape produciría un raster corrido o
-    fallaría con un error incomprensible.
+    """Resolución del arreglo radiométrico de un R-JPEG DJI.
 
     Devuelve (w, h) o None si no se puede determinar con certeza.
     """
@@ -108,6 +102,39 @@ def thermal_size(src_jpg, n_floats):
     return None
 
 
+def _write_float32_gtiff(
+    dst_tif: str,
+    arr: np.ndarray,
+    *,
+    projection: str = "",
+    geotransform: Optional[tuple] = None,
+) -> None:
+    arr32 = np.asarray(arr, dtype=np.float32)
+    h, w = arr32.shape[:2]
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(dst_tif, w, h, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES"])
+    if projection:
+        ds.SetProjection(projection)
+    if geotransform and geotransform != (0.0, 1.0, 0.0, 0.0, 0.0, 1.0):
+        ds.SetGeoTransform(geotransform)
+    ds.GetRasterBand(1).WriteArray(arr32)
+    ds.GetRasterBand(1).SetNoDataValue(np.nan)
+    ds.FlushCache()
+    ds = None
+
+
+def _copy_exif_best_effort(src_path: str, dst_tif: str) -> None:
+    try:
+        subprocess.run(
+            _build_exiftool_cmd(src_path, dst_tif),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
 def convert_one(
     src_jpg: str,
     dst_tif: str,
@@ -116,7 +143,7 @@ def convert_one(
     distance: Optional[float] = None,
     reflection: Optional[float] = None,
 ) -> bool:
-    """Convierte un R-JPEG a GeoTIFF Float32 usando dji_irp."""
+    """Convierte un R-JPEG DJI DIRP a GeoTIFF Float32 usando dji_irp."""
     cfg = resolve_thermal_params(emissivity, humidity, distance, reflection)
     emissivity = cfg["emissivity"]
     humidity = cfg["humidity"]
@@ -130,7 +157,6 @@ def convert_one(
         raw_path = tmp.name
 
     try:
-        # 1. Extraer raw float32 con dji_irp homologado con parámetros SIATA:
         ok, _eff_h = run_dji_irp_extract(
             src_jpg,
             raw_path,
@@ -145,10 +171,6 @@ def convert_one(
         if not ok:
             return False
 
-        # 2. Leer raw y envolver en GeoTIFF. La resolución se infiere de la
-        # foto: el sensor térmico varía según el modelo (640x512 en H20T/M3T/
-        # M30T, 1280x1024 en los más nuevos) y fijarla obligaría a tocar código
-        # para cada cámara nueva.
         raw = np.fromfile(raw_path, dtype=np.float32)
         size = thermal_size(src_jpg, len(raw))
         if size is None:
@@ -161,41 +183,103 @@ def convert_one(
             return False
         w, h = size
         arr = raw.reshape(h, w)
-
-        drv = gdal.GetDriverByName("GTiff")
-        ds = drv.Create(dst_tif, w, h, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES"])
-        ds.GetRasterBand(1).WriteArray(arr)
-        ds.GetRasterBand(1).SetNoDataValue(np.nan)
-        ds.FlushCache()
-        ds = None
-
-        # 3. Geolocalizar: copiar el GPS/gimbal EXIF del R-JPEG fuente (el
-        # drone ya lo embebió ahí) al TIFF de temperatura. dji_irp por sí
-        # solo NO propaga nada de esto — solo decodifica el arreglo crudo.
-        # Doble uso: (a) prepare_thermal_native_odm.py lo necesita para
-        # armar geo.txt del proyecto ODM térmico nativo (y lo vuelve a copiar
-        # a los TIFF re-encodeados en Kelvin×100 que arma para ODM); (b)
-        # exportar/entregar estos TIFF Float32 °C a software externo
-        # (Agisoft, Pix4D) que arma su propia alineación a partir del
-        # GPS/gimbal de cada foto individual.
-        # Best-effort: si la fuente no tiene GPS o exiftool falla, se deja
-        # el TIFF sin geotags en vez de fallar toda la conversión (el dato
-        # radiométrico ya escrito arriba sigue siendo válido igual).
-        try:
-            subprocess.run(
-                _build_exiftool_cmd(src_jpg, dst_tif),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-        except Exception:
-            pass
-
+        _write_float32_gtiff(dst_tif, arr)
+        _copy_exif_best_effort(src_jpg, dst_tif)
         return True
 
     finally:
         if os.path.exists(raw_path):
             os.unlink(raw_path)
+
+
+def convert_one_flir(src_jpg: str, dst_tif: str) -> bool:
+    """Convierte un R-JPEG FLIR APP1 a GeoTIFF Float32 °C vía Planck + exiftool."""
+    try:
+        arr = extract_flir_temperature_c(src_jpg)
+        _write_float32_gtiff(dst_tif, arr)
+        _copy_exif_best_effort(src_jpg, dst_tif)
+        return True
+    except Exception as exc:
+        if os.path.exists(dst_tif):
+            try:
+                os.remove(dst_tif)
+            except OSError:
+                pass
+        print(f"  ❌ {os.path.basename(src_jpg)}: fallo extrayendo temperatura FLIR ({exc})")
+        return False
+
+
+def _read_radiometric_tiff_celsius(src_tif: str) -> tuple[np.ndarray, str, Optional[tuple]]:
+    """Lee y valida un TIFF radiométrico (uint16 centi/deci-Kelvin o Float32/64 °C/K) → Float32 °C."""
+    ds = gdal.Open(src_tif)
+    if ds is None:
+        raise RuntimeError(f"GDAL no pudo abrir el TIFF: {src_tif}")
+    proj = ds.GetProjection() or ""
+    gt = ds.GetGeoTransform()
+    band = ds.GetRasterBand(1)
+    nodata_val = band.GetNoDataValue()
+    a = band.ReadAsArray()
+    ds = None
+
+    bname = os.path.basename(src_tif)
+    if np.issubdtype(a.dtype, np.floating):
+        af = a.astype(np.float64, copy=False)
+        base_bad = ~np.isfinite(af)
+        if nodata_val is not None and math.isfinite(nodata_val):
+            base_bad |= af == float(nodata_val)
+        pre_valid = af[~(base_bad | (af < -100.0))]
+        if pre_valid.size > 0:
+            med_val = float(np.median(pre_valid))
+            p5_val = float(np.percentile(pre_valid, 5))
+            if 220.0 <= med_val <= 400.0 and p5_val >= 200.0:
+                print(
+                    f"  ⚠ {bname}: valores Float en Kelvin detectados "
+                    f"(mediana={med_val:.2f} K, p5={p5_val:.2f} K) — convirtiendo automáticamente a °C (-273.15)"
+                )
+                af = af - 273.15
+        bad = base_bad | (af < -100.0)
+        temp_c = af.astype(np.float32)
+        temp_c[bad] = np.nan
+    else:
+        ai = a.astype(np.int64, copy=False)
+        raw_bad = ai <= 0
+        if nodata_val is not None and math.isfinite(nodata_val):
+            raw_bad |= ai == int(round(nodata_val))
+        valid_raw = ai[~raw_bad]
+        raw_med = float(np.median(valid_raw)) if valid_raw.size > 0 else 0.0
+        if 2331.0 <= raw_med <= 4500.0:
+            bad = raw_bad | (ai < 2331) | (ai > 6553)
+            temp_c = (a.astype(np.float32) * 0.1) - np.float32(273.15)
+        else:
+            bad = raw_bad | (ai < 23315) | (ai > 65535)
+            temp_c = (a.astype(np.float32) - np.float32(27315.0)) * np.float32(0.01)
+        temp_c[bad] = np.nan
+
+    valid_count = int(np.count_nonzero(np.isfinite(temp_c)))
+    valid_frac = (valid_count / temp_c.size) if temp_c.size > 0 else 0.0
+    if valid_frac < 0.01:
+        raise ValueError(
+            f"TIFF sin temperaturas radiométricas válidas en {bname}: "
+            f"solo {valid_frac * 100.0:.2f}% de píxeles válidos (< 1%)."
+        )
+    return temp_c, proj, gt
+
+
+def convert_one_radiometric_tiff(src_tif: str, dst_tif: str) -> bool:
+    """Normaliza un TIFF radiométrico (uint16 centi/deci-Kelvin o Float32/64 °C/K) a GeoTIFF Float32 °C."""
+    try:
+        temp_c, proj, gt = _read_radiometric_tiff_celsius(src_tif)
+        _write_float32_gtiff(dst_tif, temp_c, projection=proj, geotransform=gt)
+        _copy_exif_best_effort(src_tif, dst_tif)
+        return True
+    except Exception as exc:
+        if os.path.exists(dst_tif):
+            try:
+                os.remove(dst_tif)
+            except OSError:
+                pass
+        print(f"  ❌ {os.path.basename(src_tif)}: fallo normalizando TIFF radiométrico ({exc})")
+        return False
 
 
 _EXIF_COPY_TAGS = [
@@ -212,6 +296,8 @@ _EXIF_COPY_TAGS = [
     "-Model",
     "-FocalLength",
     "-FocalLengthIn35mmFormat",
+    "-FocalPlaneXResolution",
+    "-FocalPlaneResolutionUnit",
     "-ExifImageWidth",
     "-ExifImageHeight",
     "-DateTimeOriginal",
@@ -229,21 +315,75 @@ def _build_exiftool_cmd(src_spec, dst_tif=None):
     return cmd
 
 
+def _discover_thermal_inputs(src_dir: str) -> list[str]:
+    if not os.path.isdir(src_dir):
+        return []
+    env_override = os.environ.get("THERMAL_BACKEND", "").strip().lower()
+    files: list[str] = []
+    for fname in sorted(os.listdir(src_dir)):
+        if fname.startswith("."):
+            continue
+        fpath = os.path.join(src_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        low = fname.lower()
+        stem_l = os.path.splitext(low)[0]
+        if stem_l.endswith("_mask"):
+            continue
+        if env_override == BACKEND_RADIOMETRIC_TIFF:
+            if low.endswith((".tif", ".tiff")):
+                files.append(fpath)
+        elif env_override in (BACKEND_DJI_DIRP, BACKEND_FLIR_RJPEG):
+            if low.endswith((".jpg", ".jpeg")):
+                files.append(fpath)
+        else:
+            if is_thermal_image(fpath):
+                files.append(fpath)
+    return files
+
+
 def main():
     src_dir = sys.argv[1] if len(sys.argv) > 1 else "data/termica_mosaico"
     dst_dir = sys.argv[2] if len(sys.argv) > 2 else "preprocessing/thermal_dji_sdk"
 
     os.makedirs(dst_dir, exist_ok=True)
 
+    env_override = os.environ.get("THERMAL_BACKEND", "").strip().lower()
+    if env_override and env_override != "auto" and env_override not in VALID_BACKENDS:
+        print(f"❌ THERMAL_BACKEND inválido: {env_override!r} (válidos: {', '.join(VALID_BACKENDS)})")
+        sys.exit(1)
+
+    src_files = _discover_thermal_inputs(src_dir)
+    if not src_files:
+        print(f"❌ No se encontraron imágenes térmicas en {src_dir}")
+        sys.exit(1)
+
+    try:
+        backend = detect_thermal_backend(src_files)
+    except ValueError as exc:
+        print(f"❌ Error detectando backend térmico: {exc}")
+        sys.exit(1)
+
+    if backend == BACKEND_DJI_DIRP and not os.path.isfile(DJI_IRP):
+        print(f"❌ dji_irp no encontrado en {DJI_IRP}")
+        print("   Extrae el SDK: unzip dji_thermal_sdk_v1.8_20250829.zip -d dji_thermal_sdk/")
+        sys.exit(1)
+
     cfg = resolve_thermal_params()
+    sdk_desc = {
+        BACKEND_DJI_DIRP: "DJI Thermal SDK v1.8 dji_irp (DIRP API 0x13)",
+        BACKEND_FLIR_RJPEG: "FLIR APP1 Planck (RawThermalImage + exiftool)",
+        BACKEND_RADIOMETRIC_TIFF: "Radiometric TIFF normalization (Float32 °C)",
+    }.get(backend, backend)
     sidecar = {
-        "sdk": "DJI Thermal SDK v1.8 dji_irp (DIRP API 0x13)",
+        "backend": backend,
+        "sdk": sdk_desc,
         "format": "Float32 apparent temperature (°C)",
         "emissivity": cfg["emissivity"],
         "humidity_requested_pct": cfg["humidity"],
         "distance_m": cfg["distance"],
         "reflection_c": cfg["reflection"],
-        "parameter_source": cfg["source"],
+        "parameter_source": cfg["source"] if backend == BACKEND_DJI_DIRP else "embedded_metadata",
     }
     try:
         with open(os.path.join(dst_dir, "thermal_params.json"), "w", encoding="utf-8") as f:
@@ -251,20 +391,9 @@ def main():
     except Exception as exc:
         print(f"  ⚠ Aviso al escribir thermal_params.json: {exc}")
 
-    # Pre-flight: check dji_irp exists
-    if not os.path.isfile(DJI_IRP):
-        print(f"❌ dji_irp no encontrado en {DJI_IRP}")
-        print("   Extrae el SDK: unzip dji_thermal_sdk_v1.8_20250829.zip -d dji_thermal_sdk/")
-        sys.exit(1)
-
-    jpgs = sorted(glob.glob(os.path.join(src_dir, "*_T.JPG")))
-    if not jpgs:
-        print(f"❌ No se encontraron imágenes *_T.JPG en {src_dir}")
-        sys.exit(1)
-
-    jw, jh = _jpeg_size(jpgs[0])
+    jw, jh = _jpeg_size(src_files[0])
     print(
-        f"Convirtiendo {len(jpgs)} R-JPEG → GeoTIFF Float32 "
+        f"Convirtiendo {len(src_files)} imágenes ({backend}) → GeoTIFF Float32 "
         f"(sensor térmico {jw}x{jh}, inferido de las fotos) "
         f"con {NPROCS} en paralelo..."
     )
@@ -274,56 +403,65 @@ def main():
     fail = 0
     done = 0
 
-    # Los ya convertidos (skip) se filtran ANTES de mandar nada al pool: no
-    # tiene sentido ocupar un hilo en abrir con GDAL un .tif que ni se va a
-    # tocar.
     pendientes = []
-    reused_paths = []
-    for jpg in jpgs:
-        stem = os.path.basename(jpg).replace(".JPG", "")
+    reused_by_ext: dict[str, list[str]] = {}
+    for src in src_files:
+        stem = Path(src).stem
+        src_ext = Path(src).suffix
         dst = os.path.join(dst_dir, f"{stem}.tif")
         if os.path.exists(dst):
-            ds = gdal.Open(dst)
+            try:
+                ds = gdal.Open(dst)
+            except RuntimeError:
+                ds = None
             if ds is not None:
                 skip += 1
-                reused_paths.append(dst)
+                reused_by_ext.setdefault(src_ext, []).append(dst)
                 ds = None
                 continue
-            os.remove(dst)  # corrupto: se regenera
-        pendientes.append((jpg, dst))
+            os.remove(dst)
+        pendientes.append((src, dst))
 
     stamp_path = os.path.join(dst_dir, ".rtk_xmp_v2")
     backfill_ok = True
-    if reused_paths and not os.path.isfile(stamp_path):
-        print(f"🏷️  Actualizando XMP RTK en {len(reused_paths)} TIFF térmicos existentes …")
-        try:
-            r = subprocess.run(
-                _build_exiftool_cmd(os.path.join(src_dir, "%f.JPG")),
-                input="\n".join(reused_paths),
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            if r.returncode != 0:
+    if reused_by_ext and not os.path.isfile(stamp_path):
+        total_reused = sum(len(v) for v in reused_by_ext.values())
+        print(f"🏷️  Actualizando XMP RTK en {total_reused} TIFF térmicos existentes …")
+        for src_ext, reused_paths in reused_by_ext.items():
+            try:
+                r = subprocess.run(
+                    _build_exiftool_cmd(os.path.join(src_dir, f"%f{src_ext}")),
+                    input="\n".join(reused_paths),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if r.returncode != 0:
+                    backfill_ok = False
+                    print(f"  ⚠ No se pudo actualizar XMP RTK en existentes ({src_ext}): {r.stderr[:250]}")
+            except Exception as exc:
                 backfill_ok = False
-                print(f"  ⚠ No se pudo actualizar XMP RTK en existentes: {r.stderr[:250]}")
-        except Exception as exc:
-            backfill_ok = False
-            print(f"  ⚠ No se pudo actualizar XMP RTK en existentes: {exc}")
+                print(f"  ⚠ No se pudo actualizar XMP RTK en existentes ({src_ext}): {exc}")
 
     with ThreadPoolExecutor(max_workers=NPROCS) as pool:
-        futuros = {
-            pool.submit(
-                convert_one,
-                jpg,
-                dst,
-                cfg["emissivity"],
-                cfg["humidity"],
-                cfg["distance"],
-                cfg["reflection"],
-            ): jpg
-            for jpg, dst in pendientes
-        }
+        futuros = {}
+        for src, dst in pendientes:
+            if backend == BACKEND_DJI_DIRP:
+                fut = pool.submit(
+                    convert_one,
+                    src,
+                    dst,
+                    cfg["emissivity"],
+                    cfg["humidity"],
+                    cfg["distance"],
+                    cfg["reflection"],
+                )
+            elif backend == BACKEND_FLIR_RJPEG:
+                fut = pool.submit(convert_one_flir, src, dst)
+            else:
+                fut = pool.submit(convert_one_radiometric_tiff, src, dst)
+            futuros[fut] = src
+
         for fut in as_completed(futuros):
             done += 1
             if fut.result():

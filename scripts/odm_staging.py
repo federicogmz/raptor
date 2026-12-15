@@ -32,6 +32,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from statistics import median
 
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
+from core.thermal_sensors import compute_thermal_focal_ratio, predict_odm_camera_id  # noqa: E402
+
 # Precisión asumida cuando una captura puntual no trae fix RTK. Conservador a
 # propósito: es peor decirle a ODM que confíe en un GPS que no lo merece que
 # quedarse corto.
@@ -46,7 +51,7 @@ V_ACC_MIXTO_SIN_RTK = 20.0
 H_ACC_RTK_FLOAT = 0.30
 V_ACC_RTK_FLOAT = 0.60
 
-EXIF_CACHE_SCHEMA = 3
+EXIF_CACHE_SCHEMA = 4
 EXIF_CLEAN_SCHEMA = 1
 _GPS_EPOCH_TS = 315964800.0  # 1980-01-06T00:00:00Z
 _GPS_UTC_LEAP_S = 18.0
@@ -283,6 +288,13 @@ def _leer_gps_lote(rutas):
             "-ExifImageHeight",
             "-FocalLength",
             "-FocalLengthIn35mmFormat",
+            "-FocalPlaneXResolution",
+            "-FocalPlaneResolutionUnit",
+            "-XMP:BandName",
+            "-FLIR:BandName",
+            "-Camera:BandName",
+            "-RelativeAltitude",
+            "-CalibratedFocalLength",
             "-DewarpData",
             "-DewarpFlag",
             "-@",
@@ -852,3 +864,96 @@ def escribir_camera_seed(registros, seed_path, etiqueta="imágenes"):
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
     return salida
+
+
+def escribir_thermal_camera_seed(registros_src, registros_staged, seed_path, *, etiqueta="imágenes térmicas") -> bool:
+    """Escribe `<proj_dir>/.raptor_camera_seed.json` para sensores térmicos no-DIRP.
+
+    Calcula `cam_id` exacto desde `registros_staged` (replicando `opendm/photo.py`) y
+    `focal_ratio` físico desde `registros_src`. Devuelve `True` si escribió la semilla.
+    """
+    if os.environ.get("RAPTOR_CAMERA_SEED", "1").strip().lower() in ("0", "false", "no", "off"):
+        if os.path.isfile(seed_path):
+            os.unlink(seed_path)
+        return False
+
+    src_by_name = {nombre: exif for nombre, exif in registros_src if nombre}
+    src_by_stem = {os.path.splitext(nombre)[0]: exif for nombre, exif in registros_src if nombre}
+
+    grupos = {}
+    for nombre_st, exif_st in registros_staged:
+        exif_src = src_by_name.get(nombre_st)
+        if exif_src is None:
+            exif_src = src_by_stem.get(os.path.splitext(nombre_st)[0], exif_st)
+
+        w = (
+            _to_int(exif_st.get("ImageWidth"))
+            or _to_int(exif_st.get("ExifImageWidth"))
+            or _to_int(exif_src.get("ImageWidth"))
+            or _to_int(exif_src.get("ExifImageWidth"))
+        )
+        h = (
+            _to_int(exif_st.get("ImageHeight"))
+            or _to_int(exif_st.get("ExifImageHeight"))
+            or _to_int(exif_src.get("ImageHeight"))
+            or _to_int(exif_src.get("ExifImageHeight"))
+        )
+        if not w or not h or w <= 0 or h <= 0:
+            continue
+
+        cam_id = predict_odm_camera_id(exif_st, w, h)
+        if not cam_id:
+            continue
+        focal_ratio, source, _profile = compute_thermal_focal_ratio(exif_src, w, h)
+        if focal_ratio is None or focal_ratio <= 0:
+            continue
+
+        entry = grupos.setdefault(cam_id, {"w": int(w), "h": int(h), "ratios": [], "sources": []})
+        entry["ratios"].append(float(focal_ratio))
+        entry["sources"].append(source)
+
+    salida = {}
+    for cam_id, info in sorted(grupos.items()):
+        fxs = info["ratios"]
+        fx_med = float(median(fxs))
+        if fx_med > 0 and max(abs(x - fx_med) for x in fxs) > 0.015 * fx_med:
+            print(
+                f"⚠  {cam_id}: dispersión > 1.5 % en focal_x térmico entre tomas "
+                f"({min(fxs):.4f}..{max(fxs):.4f}); omitiendo semilla para no mezclar calibraciones."
+            )
+            continue
+        r = round(fx_med, 6)
+        fuente = info["sources"][0] if info["sources"] else "thermal_optics"
+        salida[cam_id] = {
+            "projection_type": "brown",
+            "width": info["w"],
+            "height": info["h"],
+            "focal_x": r,
+            "focal_y": r,
+            "c_x": 0.0,
+            "c_y": 0.0,
+            "k1": 0.0,
+            "k2": 0.0,
+            "p1": 0.0,
+            "p2": 0.0,
+            "k3": 0.0,
+        }
+        print(f"📷 Semilla térmica ({fuente}, {len(fxs)} {etiqueta}) para {cam_id}: focal_x={r:.6f}")
+
+    if not salida:
+        if os.path.isfile(seed_path):
+            os.unlink(seed_path)
+        return False
+
+    parent = os.path.dirname(seed_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".camseed_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(salida, fh, sort_keys=True, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, seed_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+    return True
