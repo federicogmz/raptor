@@ -68,8 +68,8 @@ HULL_THERMAL_PATH = "outputs/hull_thermal.geojson"
 HULL_MS_PATH = "outputs/hull_multispectral.geojson"
 
 
-def _parse_thnat_temp_min(default=-20.0):
-    raw = os.environ.get("RAPTOR_THNAT_TEMP_MIN")
+def _parse_float_env(var_name: str, default: float) -> float:
+    raw = os.environ.get(var_name)
     if raw is not None and raw.strip() != "":
         try:
             val = float(raw)
@@ -77,6 +77,61 @@ def _parse_thnat_temp_min(default=-20.0):
                 return val
         except ValueError:
             pass
+        print(f"  ⚠ {var_name}={raw!r} inválido — usando {default!r}")
+    return default
+
+
+def _parse_thnat_temp_min(default=-20.0):
+    return _parse_float_env("RAPTOR_THNAT_TEMP_MIN", default)
+
+
+def _parse_thnat_max_trim_frac(default: float = 0.35) -> float:
+    fallback = default if 0.0 <= default <= 1.0 else 0.35
+    val = _parse_float_env("RAPTOR_THNAT_MAX_TRIM_FRAC", fallback)
+    if 0.0 <= val <= 1.0:
+        return val
+    raw = os.environ.get("RAPTOR_THNAT_MAX_TRIM_FRAC")
+    print(f"  ⚠ RAPTOR_THNAT_MAX_TRIM_FRAC={raw!r} fuera de rango [0.0, 1.0] — usando {fallback}")
+    return fallback
+
+
+THNAT_HOTSPOT_PROTECT_MIN_C = 20.0
+THNAT_HOTSPOT_PROTECT_MAX_C = 150.0
+
+
+def _parse_thnat_hotspot_protect_c(default: float = 40.0) -> float:
+    fallback = default if THNAT_HOTSPOT_PROTECT_MIN_C <= default <= THNAT_HOTSPOT_PROTECT_MAX_C else 40.0
+    val = _parse_float_env("RAPTOR_THNAT_HOTSPOT_PROTECT_C", fallback)
+    if THNAT_HOTSPOT_PROTECT_MIN_C <= val <= THNAT_HOTSPOT_PROTECT_MAX_C:
+        return val
+    raw = os.environ.get("RAPTOR_THNAT_HOTSPOT_PROTECT_C")
+    print(
+        f"  ⚠ RAPTOR_THNAT_HOTSPOT_PROTECT_C={raw!r} fuera de rango "
+        f"[{THNAT_HOTSPOT_PROTECT_MIN_C:.1f}, {THNAT_HOTSPOT_PROTECT_MAX_C:.1f}] °C — usando {fallback:.1f}"
+    )
+    return fallback
+
+
+def _remove_stale_hull_geojson(path: str | None) -> None:
+    if path and os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _parse_trim_thermal_hull_mode(default: str = "auto") -> str:
+    raw = os.environ.get("RAPTOR_TRIM_THERMAL_HULL")
+    if raw is None or raw.strip() == "":
+        return default
+    mode = raw.strip().lower()
+    if mode in ("auto", "on", "off"):
+        return mode
+    if mode in ("1", "true", "yes"):
+        return "on"
+    if mode in ("0", "false", "no"):
+        return "off"
+    print(f"  ⚠ RAPTOR_TRIM_THERMAL_HULL={raw!r} inválido — usando {default!r}")
     return default
 
 
@@ -107,6 +162,13 @@ THNAT_TEMP_MIN = _parse_thnat_temp_min(-20.0)
 THNAT_HARD_LO, THNAT_HARD_HI = THNAT_TEMP_MIN, 150.0
 THNAT_DESPIKE_WIN = 9  # px: ventana de mediana para detectar spikes puntuales
 THNAT_DESPIKE_DEV = 10.0  # °C: desviación vs mediana local = spike (reemplaza por mediana)
+THNAT_HOTSPOT_MIN_CLUSTER_PX = 3  # px mínimos en vecindad 3×3 / clúster para proteger foco real
+THNAT_HOTSPOT_PROTECT_C = _parse_thnat_hotspot_protect_c(40.0)  # °C (= TERM_BREAKS[0]), rango [20, 150]
+THNAT_HOTSPOT_DILATE_PX = 2  # px de contexto térmico preservados alrededor de focos en borde
+THNAT_HOTSPOT_BORDER_BAND_PX = 12  # px: franja máxima fuera del casco para rescate de focos que cruzan borde
+THNAT_RELIEF_MIN_M = 80.0  # m: piso absoluto de relieve (p95-p5) antes de omitir casco de plano único
+THNAT_RELIEF_AGL_FACTOR = 0.75  # múltiplo de AGL por encima del cual un plano z_ref único es inválido
+THNAT_MAX_TRIM_FRAC = _parse_thnat_max_trim_frac(0.35)  # fracción máx recortable por casco en modo auto
 
 
 def _target_crs(proj_wkt):
@@ -176,6 +238,36 @@ _SPARSE_AGL_MIN_M = 5.0
 _SPARSE_AGL_MAX_M = 2000.0
 
 
+def _extract_georef_sparse_point_zs(rec: dict) -> list[float] | None:
+    """Extrae las cotas Z finitas de `points` si la reconstrucción trae
+    `reference_lla` válido y al menos `_SPARSE_AGL_MIN_POINTS` (10) puntos."""
+    ref_lla = rec.get("reference_lla")
+    if not isinstance(ref_lla, dict) or ref_lla.get("latitude") is None or ref_lla.get("longitude") is None:
+        return None
+    points = rec.get("points")
+    if not isinstance(points, dict):
+        return None
+    pt_zs: list[float] = []
+    for pt in points.values():
+        if not isinstance(pt, dict):
+            continue
+        coords = pt.get("coordinates")
+        if not isinstance(coords, (list, tuple)) or len(coords) < 3:
+            continue
+        raw_z = coords[2]
+        if isinstance(raw_z, bool):
+            continue
+        try:
+            pz = float(raw_z)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(pz):
+            pt_zs.append(pz)
+    if len(pt_zs) < _SPARSE_AGL_MIN_POINTS:
+        return None
+    return pt_zs
+
+
 def _estimate_agl_from_reconstruction(recon_path: str) -> float | None:
     """Estima el AGL (altura sobre el terreno) en metros desde la nube dispersa
     de un opensfm/reconstruction.json: median(camera_z) - median(sparse_points_z).
@@ -197,13 +289,11 @@ def _estimate_agl_from_reconstruction(recon_path: str) -> float | None:
     if rec is None:
         return None
 
-    ref_lla = rec.get("reference_lla")
-    if not isinstance(ref_lla, dict) or ref_lla.get("latitude") is None or ref_lla.get("longitude") is None:
-        return None
-
     shots = rec.get("shots")
-    points = rec.get("points")
-    if not isinstance(shots, dict) or not isinstance(points, dict):
+    if not isinstance(shots, dict):
+        return None
+    pt_zs = _extract_georef_sparse_point_zs(rec)
+    if pt_zs is None:
         return None
 
     cam_zs = []
@@ -226,30 +316,40 @@ def _estimate_agl_from_reconstruction(recon_path: str) -> float | None:
     if len(cam_zs) < _SPARSE_AGL_MIN_CAMS:
         return None
 
-    pt_zs = []
-    for pt in points.values():
-        if not isinstance(pt, dict):
-            continue
-        coords = pt.get("coordinates")
-        if not isinstance(coords, (list, tuple)) or len(coords) < 3:
-            continue
-        raw_z = coords[2]
-        if isinstance(raw_z, bool):
-            continue
-        try:
-            pz = float(raw_z)
-        except (TypeError, ValueError):
-            continue
-        if np.isfinite(pz):
-            pt_zs.append(pz)
-
-    if len(pt_zs) < _SPARSE_AGL_MIN_POINTS:
-        return None
-
     agl = float(np.median(cam_zs) - np.median(pt_zs))
     if not np.isfinite(agl) or not (_SPARSE_AGL_MIN_M <= agl <= _SPARSE_AGL_MAX_M):
         return None
     return agl
+
+
+def _estimate_relief_from_reconstruction(recon_path: str) -> float | None:
+    """Estima el relieve vertical robusto (p95 - p5 en metros) desde `points`
+    de la reconstrucción principal de OpenSfM.
+
+    Exige `reference_lla` válido y al menos 10 puntos 3D con Z finita. El rango
+    interpercentil p95-p5 ignora outliers extremos de triangulación SfM.
+    """
+    if not recon_path or not os.path.isfile(recon_path):
+        return None
+    try:
+        with open(recon_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+
+    rec = _select_main_reconstruction(data)
+    if rec is None:
+        return None
+
+    pt_zs = _extract_georef_sparse_point_zs(rec)
+    if pt_zs is None:
+        return None
+
+    p5, p95 = np.percentile(pt_zs, [5, 95])
+    relief = float(p95 - p5)
+    if not np.isfinite(relief) or relief < 0.0:
+        return None
+    return relief
 
 
 RGB_OV_ZBANDS = 5  # nº de bandas de elevación para el solape de cámaras.
@@ -952,14 +1052,49 @@ def trim_thermal_native():
     ds = None
     before = int(valid.sum())
 
-    # Despike: spikes locales (ruido de sensor/textura) → mediana local.
-    # Conserva cobertura; respeta bordes térmicos reales (más anchos que la
-    # ventana de mediana).
+    hotspot_protect_c = _parse_thnat_hotspot_protect_c(THNAT_HOTSPOT_PROTECT_C)
+    min_cluster_px = max(1, int(THNAT_HOTSPOT_MIN_CLUSTER_PX))
+
+    # Despike relativo consciente de clústeres + detector de impulso en anillo 3×3:
+    # - Reemplaza anomalías frías (med - a > THNAT_DESPIKE_DEV).
+    # - Reemplaza anomalías calientes (a - med > THNAT_DESPIKE_DEV) si:
+    #     1) sobresalen > THNAT_DESPIKE_DEV sobre TODOS sus 8 vecinos inmediatos
+    #        (impulso puntual incluso junto a un techo caliente o en escena >= 40 °C),
+    #     2) carecen de soporte relativo en vecindad 3×3 (< min_cluster_px píxeles
+    #        con a - med > 0.5 * THNAT_DESPIKE_DEV y a <= THNAT_HARD_HI), o
+    #     3) superan THNAT_HARD_HI.
     a_fill = np.where(valid, a, np.nanmedian(a[valid]) if valid.any() else 0.0)
     med = ndimage.median_filter(a_fill, size=THNAT_DESPIKE_WIN)
-    spike = valid & (np.abs(a - med) > THNAT_DESPIKE_DEV)
+    cold_anom = valid & ((med - a) > THNAT_DESPIKE_DEV)
+    warm_anom = valid & ((a - med) > THNAT_DESPIKE_DEV)
+    if warm_anom.any():
+        hot_support = valid & (a <= THNAT_HARD_HI) & ((a - med) > 0.5 * THNAT_DESPIKE_DEV)
+        hot_neighbors = ndimage.convolve(
+            hot_support.astype(np.uint8),
+            np.ones((3, 3), dtype=np.uint8),
+            mode="constant",
+            cval=0,
+        )
+        ring_fp = np.ones((3, 3), dtype=bool)
+        ring_fp[1, 1] = False
+        ring_max = ndimage.maximum_filter(
+            np.where(valid & np.isfinite(a), a, np.float32(-np.inf)),
+            footprint=ring_fp,
+            mode="constant",
+            cval=float("-inf"),
+        )
+        is_impulse_warm = np.isfinite(ring_max) & ((a - ring_max) > THNAT_DESPIKE_DEV)
+        warm_spike = warm_anom & (is_impulse_warm | (hot_neighbors < min_cluster_px) | (a > THNAT_HARD_HI))
+        protected_hot = warm_anom & ~warm_spike
+    else:
+        protected_hot = np.zeros_like(valid, dtype=bool)
+        warm_spike = warm_anom
+    spike = cold_anom | warm_spike
     a[spike] = med[spike]
-    print(f"  despike: {int(spike.sum()):,} px reemplazados por mediana local (|ΔT|>{THNAT_DESPIKE_DEV}°C)")
+    print(
+        f"  despike: {int(spike.sum()):,} px reemplazados por mediana local "
+        f"(|ΔT|>{THNAT_DESPIKE_DEV}°C; focos calientes protegidos={int(protected_hot.sum()):,} px)"
+    )
 
     # Cota física dura: valores fuera de rango plausible del sensor → nodata.
     thnat_lo = _parse_thnat_temp_min(THNAT_TEMP_MIN if THNAT_TEMP_MIN != -20.0 else THNAT_HARD_LO)
@@ -967,22 +1102,123 @@ def trim_thermal_native():
     valid = valid & ~extreme
     print(f"  extremos físicos (fuera [{thnat_lo:.0f},{THNAT_HARD_HI:.0f}]°C): {int(extreme.sum()):,} px")
 
-    valid = _apply_hull(
-        valid,
-        THNAT_RECON,
-        gt,
-        W,
-        H,
-        proj,
-        "térmico",
-        geojson_out=HULL_THERMAL_PATH,
-        agl_hint_m=_reference_agl_m(recon_path=THNAT_RECON),
-    )
+    hull_mode = _parse_trim_thermal_hull_mode("auto")
+    recon_path = _thnat_recon_path()
+    apply_hull = True
+    agl_hint_m = None
+    rescued_px = 0
+
+    if hull_mode == "off":
+        apply_hull = False
+        print("  Térmico: RAPTOR_TRIM_THERMAL_HULL=off — se omite recorte espacial por casco convexo")
+    else:
+        # Prioridad original RGB/MS vs DSM -> nube térmica -> meta -> 80 m para proyectar el casco
+        agl_hint_m = _reference_agl_m(recon_path=recon_path)
+        if hull_mode == "auto":
+            # La guarda de relieve compara contra el AGL propio del vuelo térmico primero
+            th_agl = _estimate_agl_from_reconstruction(recon_path) or agl_hint_m or AGL_TIPICO_M
+            relief_m = _estimate_relief_from_reconstruction(recon_path)
+            relief_limit_m = max(THNAT_RELIEF_MIN_M, THNAT_RELIEF_AGL_FACTOR * th_agl)
+            if relief_m is not None and relief_m > relief_limit_m:
+                apply_hull = False
+                print(
+                    f"Térmico: relieve fuerte (p95-p5={relief_m:.1f} m vs AGL={th_agl:.1f} m) "
+                    f"— se omite recorte por casco de plano único para preservar cobertura y focos"
+                )
+
+    if not apply_hull:
+        _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+    else:
+        valid_pre_hull = valid
+        mask = _footprint_hull_mask(
+            recon_path,
+            gt,
+            W,
+            H,
+            proj,
+            geojson_out=HULL_THERMAL_PATH,
+            agl_hint_m=agl_hint_m,
+        )
+        if mask is None:
+            _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+            print(f"  ⚠ {recon_path} no encontrado — sin recorte por casco convexo (térmico)")
+        else:
+            before_hull = int(valid_pre_hull.sum())
+            after_hull_raw = int((valid_pre_hull & mask).sum())
+            if before_hull > 0 and after_hull_raw == 0:
+                _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+                print(
+                    f"  ⚠ El casco convexo (térmico) no se superpone con los píxeles válidos "
+                    f"({before_hull:,} px) — conservando ortomosaico original"
+                )
+            else:
+                max_trim_frac = _parse_thnat_max_trim_frac(THNAT_MAX_TRIM_FRAC)
+                trim_frac = (before_hull - after_hull_raw) / before_hull if before_hull > 0 else 0.0
+                if hull_mode == "auto" and trim_frac > max_trim_frac:
+                    _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+                    print(
+                        f"  ⚠ Térmico: casco convexo recortaría {100 * trim_frac:.1f}% "
+                        f"(>{100 * max_trim_frac:.1f}% máx, RAPTOR_THNAT_MAX_TRIM_FRAC) "
+                        f"— se omite recorte por casco para preservar cobertura"
+                    )
+                else:
+                    valid = valid_pre_hull & mask
+                    raw_hull_trimmed = before_hull - after_hull_raw
+                    if hull_mode == "auto":
+                        hot_cand = valid_pre_hull & (a >= hotspot_protect_c) & ((a - med) > THNAT_DESPIKE_DEV)
+                        if hot_cand.any():
+                            labels, n_labels = ndimage.label(hot_cand, structure=np.ones((3, 3), dtype=np.uint8))
+                            if n_labels > 0:
+                                if min_cluster_px <= 1:
+                                    hot_clusters = hot_cand
+                                else:
+                                    counts = np.bincount(labels.ravel())
+                                    counts[0] = 0
+                                    hot_clusters = (counts >= min_cluster_px)[labels]
+                                touching_ids = np.unique(labels[mask & hot_clusters])
+                                touching_ids = touching_ids[touching_ids > 0]
+                                if touching_ids.size > 0:
+                                    keep_id = np.zeros(n_labels + 1, dtype=bool)
+                                    keep_id[touching_ids] = True
+                                    rescued_clusters = keep_id[labels]
+                                    border_band = ndimage.binary_dilation(
+                                        mask,
+                                        iterations=THNAT_HOTSPOT_BORDER_BAND_PX,
+                                    )
+                                    hot_keep = (
+                                        ndimage.binary_dilation(
+                                            rescued_clusters,
+                                            structure=np.ones((3, 3), dtype=bool),
+                                            iterations=THNAT_HOTSPOT_DILATE_PX,
+                                        )
+                                        & valid_pre_hull
+                                        & border_band
+                                    )
+                                    rescued_px = int((hot_keep & ~valid).sum())
+                                    if rescued_px > 0:
+                                        valid = valid | hot_keep
+                    net_hull_trimmed = before_hull - int(valid.sum())
+                    if rescued_px > 0:
+                        print(
+                            f"  protección de focos (>={hotspot_protect_c:.1f}°C): "
+                            f"+{rescued_px:,} px rescatados en borde del casco"
+                        )
+                        print(
+                            f"  casco convexo de huellas (térmico): "
+                            f"−{net_hull_trimmed:,} px recorte neto "
+                            f"(bruto −{raw_hull_trimmed:,} px, +{rescued_px:,} px rescatados en borde)"
+                        )
+                    else:
+                        print(
+                            f"  casco convexo de huellas (térmico): "
+                            f"−{net_hull_trimmed:,} px fuera del área realmente fotografiada"
+                        )
     after = int(valid.sum())
+    rescued_note = f"  (rescatados en borde={rescued_px:,} px)" if rescued_px > 0 else ""
     print(
         f"Térmico: válidos antes={before:,} ({100 * before / valid.size:.1f}%) "
         f"después={after:,} ({100 * after / valid.size:.1f}%)  "
-        f"recortado={100 * (before - after) / max(before, 1):.2f}%"
+        f"recortado={100 * (before - after) / max(before, 1):.2f}%{rescued_note}"
     )
 
     out = np.where(valid, a, np.nan)

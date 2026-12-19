@@ -418,6 +418,477 @@ class TestTrimThermalOnly:
         assert "AGL estimado desde nube dispersa OpenSfM" not in out_explicit
         assert np.array_equal(mask_explicit_80, mask_80)
 
+    def test_despike_consciente_de_clusteres_elimina_spikes_aislados_y_conserva_foco_real(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        monkeypatch.chdir(tmp_path)
+        gt, W, H = extent_para(n_lado=6, paso_m=20.0, px=1.0, margen_m=40.0)
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=6, altura=2491.0, paso_m=20.0, w=640, h=512, focal=0.85)
+        self._set_sparse_points(recon_path, [2300.0 + (i % 5) * 3.0 for i in range(40)])
+
+        # Fondo uniforme a 20.0 °C completamente cubierto por el casco (AGL ~185 m)
+        temp = np.full((H, W), 20.0, dtype=np.float32)
+        cy, cx = H // 2, W // 2
+        # 1) Spike caliente aislado de 1 px (+40 °C sobre fondo 20 °C -> 60.0 °C)
+        temp[cy - 20, cx - 20] = 60.0
+        # 2) Spike caliente aislado de 2 px (65.0 °C < 3 px mínimos)
+        temp[cy - 20, cx + 20 : cx + 22] = 65.0
+        # 3) Spike frío aislado de 1 px (-30.0 °C sobre fondo 20 °C; despike lo corrige a 20 °C antes de cota dura)
+        temp[cy + 20, cx - 20] = -30.0
+        # 4) Foco caliente real de 3×4 px (12 px) a 77.3 °C rodeado de 20.0 °C
+        temp[cy : cy + 3, cx : cx + 4] = 77.3
+
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        out = capsys.readouterr().out
+        assert "focos calientes protegidos=12 px" in out
+
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+
+        # Spikes aislados (1 px caliente, 2 px caliente, 1 px frío) reemplazados por la mediana local (20.0 °C)
+        assert arr[cy - 20, cx - 20] == pytest.approx(20.0, abs=1e-3)
+        assert np.allclose(arr[cy - 20, cx + 20 : cx + 22], 20.0, atol=1e-3)
+        assert arr[cy + 20, cx - 20] == pytest.approx(20.0, abs=1e-3)
+        # Foco real 3×4 a 77.3 °C intacto al 100 %
+        assert np.allclose(arr[cy : cy + 3, cx : cx + 4], 77.3, atol=1e-2)
+        assert float(np.nanmax(arr)) == pytest.approx(77.3, abs=1e-2)
+
+    def test_estimate_relief_from_reconstruction_robusto_a_outliers_y_validaciones(self, tmp_path):
+        recon_path = str(tmp_path / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=3, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+
+        # 98 puntos distribuidos linealmente entre 2140 y 2536 m + 2 outliers extremos SfM (-969,991 m y +850,000 m)
+        inliers = list(np.linspace(2140.0, 2536.0, 98))
+        pts_with_outliers = [-969991.0] + inliers + [850000.0]
+        self._set_sparse_points(recon_path, pts_with_outliers)
+
+        expected_p95_p5 = float(np.percentile(pts_with_outliers, 95) - np.percentile(pts_with_outliers, 5))
+        relief = T._estimate_relief_from_reconstruction(recon_path)
+        assert relief == pytest.approx(expected_p95_p5, abs=1e-3)
+        assert 340.0 < relief < 380.0  # inmune a -969,991 m y +850,000 m
+
+        # Menos de 10 puntos finitos -> None
+        self._set_sparse_points(recon_path, [2200.0 + i for i in range(9)])
+        assert T._estimate_relief_from_reconstruction(recon_path) is None
+
+        # Sin reference_lla -> None
+        self._set_sparse_points(recon_path, inliers[:20])
+        data = json.loads(open(recon_path, encoding="utf-8").read())
+        data[0].pop("reference_lla", None)
+        no_ref = str(tmp_path / "no_ref.json")
+        with open(no_ref, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        assert T._estimate_relief_from_reconstruction(no_ref) is None
+
+        # Archivo inexistente -> None
+        assert T._estimate_relief_from_reconstruction(str(tmp_path / "no_existe.json")) is None
+
+    def test_guarda_relieve_fuerte_omite_casco_en_auto_y_aplica_en_terreno_plano(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("RAPTOR_TRIM_THERMAL_HULL", raising=False)
+
+        # Geometría: cámaras 4×4 (90×90 m) a Z=2491 m, mediana terreno Z=2300 m (AGL=191 m).
+        # Con margen_m=80 m (raster 250×250 m), las filas superiores y=0..10 quedan fuera del casco (~15% recorte).
+        gt, W, H = extent_para(n_lado=4, paso_m=30.0, px=1.0, margen_m=80.0)
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=4, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+
+        temp = np.full((H, W), 20.0, dtype=np.float32)
+        # 1) Foco en ladera alta desplazado lejos del casco de plano único (y=4..6, ~10 px fuera de mask y=16..233):
+        #    DEBE sobrevivir en relieve fuerte (al omitir el casco) pero recortarse en terreno plano (sin rescate lejano).
+        temp[4:7, W // 2 : W // 2 + 4] = 77.3
+        # 2) Foco que sí cruza el borde real del casco (y=14..17 cruza y=16): sobrevive tanto en relieve fuerte como en plano.
+        temp[14:18, W // 2 + 20 : W // 2 + 24] = 68.0
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        # Caso A: relieve fuerte (p95 - p5 ≈ 356 m vs AGL ≈ 191 m > max(80, 0.75*191=143.25))
+        # Construimos distribución simétrica centrada en 2300 m cuyo p95 - p5 = 356.0 m
+        pts_steep = list(np.linspace(2300.0 - 197.78, 2300.0 + 197.78, 101))
+        assert T._estimate_relief_from_reconstruction(recon_path) is None  # antes de escribir puntos
+        self._set_sparse_points(recon_path, pts_steep)
+        assert T._estimate_relief_from_reconstruction(recon_path) == pytest.approx(356.0, abs=0.2)
+        assert T._estimate_agl_from_reconstruction(recon_path) == pytest.approx(191.0, abs=0.2)
+
+        T.trim_thermal_native()
+        out_steep = capsys.readouterr().out
+        assert "relieve fuerte" in out_steep
+        assert "se omite recorte por casco de plano único" in out_steep
+
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr_steep = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+        assert int(np.isfinite(arr_steep).sum()) == W * H, "en relieve fuerte debe conservar 100 % de cobertura válida"
+        assert float(np.nanmax(arr_steep)) == pytest.approx(77.3, abs=1e-2)
+        assert np.isfinite(arr_steep[2, 10])  # borde frío también conservado porque no se aplicó casco
+
+        # Caso B: terreno plano (p95 - p5 ≈ 15 m vs AGL ≈ 191 m <= 143.25 m) -> SÍ aplica casco
+        pts_flat = list(np.linspace(2300.0 - 8.33, 2300.0 + 8.33, 101))
+        self._set_sparse_points(recon_path, pts_flat)
+        assert T._estimate_relief_from_reconstruction(recon_path) == pytest.approx(15.0, abs=0.2)
+
+        T.trim_thermal_native()
+        out_flat = capsys.readouterr().out
+        assert "relieve fuerte" not in out_flat
+        assert "casco convexo de huellas (térmico)" in out_flat
+
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr_flat = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+        assert int(np.isfinite(arr_flat).sum()) < W * H, "en terreno plano el casco debe recortar los bordes"
+        assert np.isnan(arr_flat[2, 10]), "píxel frío fuera del casco debe recortarse en terreno plano"
+        # El parche lejano en y=4..6 (sin tocar mask y=16..233) se recorta en terreno plano, mientras el foco de borde sobrevive
+        assert np.isnan(arr_flat[4:7, W // 2 : W // 2 + 4]).all()
+        assert float(np.nanmax(arr_flat)) == pytest.approx(68.0, abs=1e-2)
+
+    def test_max_trim_frac_y_control_hull_off_on(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        # Con margen_m=155 m (raster 400×400 = 160,000 px) y casco ~53,200 px, el casco recortaría ~67% (> 35%)
+        gt, W, H = extent_para(n_lado=4, paso_m=30.0, px=1.0, margen_m=155.0)
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=4, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+        pts_flat = list(np.linspace(2300.0 - 8.33, 2300.0 + 8.33, 101))  # relieve plano ~15 m
+        self._set_sparse_points(recon_path, pts_flat)
+
+        temp = np.full((H, W), 22.0, dtype=np.float32)
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        # 1) Default auto (THNAT_MAX_TRIM_FRAC=0.35): aborta casco al superar 35% y conserva 100%
+        monkeypatch.delenv("RAPTOR_TRIM_THERMAL_HULL", raising=False)
+        monkeypatch.delenv("RAPTOR_THNAT_MAX_TRIM_FRAC", raising=False)
+        T.trim_thermal_native()
+        out_auto = capsys.readouterr().out
+        assert "RAPTOR_THNAT_MAX_TRIM_FRAC" in out_auto
+        assert not (tmp_path / "outputs" / "hull_thermal.geojson").exists()
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        n_auto = int(np.isfinite(ds.GetRasterBand(1).ReadAsArray()).sum())
+        ds = None
+        assert n_auto == W * H
+
+        # 1b) Con RAPTOR_THNAT_MAX_TRIM_FRAC=0.80 en auto: 67% <= 80%, así que SÍ aplica el casco
+        monkeypatch.setenv("RAPTOR_THNAT_MAX_TRIM_FRAC", "0.80")
+        T.trim_thermal_native()
+        out_relaxed = capsys.readouterr().out
+        assert "casco convexo de huellas (térmico)" in out_relaxed
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        n_relaxed = int(np.isfinite(ds.GetRasterBand(1).ReadAsArray()).sum())
+        ds = None
+        assert 0 < n_relaxed < int(0.65 * W * H)
+        monkeypatch.delenv("RAPTOR_THNAT_MAX_TRIM_FRAC", raising=False)
+
+        # 2) Con RAPTOR_TRIM_THERMAL_HULL=on (y tope default 0.35): aplica el casco aunque recorte > 35%
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "on")
+        T.trim_thermal_native()
+        out_on = capsys.readouterr().out
+        assert "casco convexo de huellas (térmico)" in out_on
+        assert (tmp_path / "outputs" / "hull_thermal.geojson").is_file()
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        n_on = int(np.isfinite(ds.GetRasterBand(1).ReadAsArray()).sum())
+        ds = None
+        assert n_on == n_relaxed
+
+        # 3) Con RAPTOR_TRIM_THERMAL_HULL=off: omite el casco espacial pero mantiene despike + cotas físicas
+        temp_off = temp.copy()
+        temp_off[10, 10] = 60.0  # spike aislado 1 px -> mediana 22 °C
+        temp_off[20:40, 20:40] = 200.0  # parche 20×20 fuera de THNAT_HARD_HI (150 °C) -> interior NaN
+        escribir_raster(str(th_src), np.stack([temp_off, alpha]), gt, alpha_last=True, nodata=float("nan"))
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "off")
+        T.trim_thermal_native()
+        out_off = capsys.readouterr().out
+        assert "RAPTOR_TRIM_THERMAL_HULL=off" in out_off
+        assert not (tmp_path / "outputs" / "hull_thermal.geojson").exists()
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr_off = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+        assert arr_off[10, 10] == pytest.approx(22.0, abs=1e-3)
+        assert np.isnan(arr_off[30, 30])
+        # Todo píxel fuera del parche 200 °C (incluidos los bordes lejanos fuera del casco) sigue finito
+        assert int(np.isfinite(arr_off).sum()) >= W * H - 20 * 20
+        assert np.isfinite(arr_off[0, 0]) and np.isfinite(arr_off[H - 1, W - 1])
+
+    def test_proteccion_foco_caliente_en_borde_cuando_casco_se_aplica(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "auto")
+        monkeypatch.delenv("RAPTOR_THNAT_HOTSPOT_PROTECT_C", raising=False)
+
+        gt, W, H = extent_para(n_lado=4, paso_m=30.0, px=1.0, margen_m=80.0)
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=4, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+        self._set_sparse_points(recon_path, list(np.linspace(2292.0, 2308.0, 50)))
+
+        temp = np.full((H, W), 20.0, dtype=np.float32)
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        # Foco caliente real que CRUZA el borde superior del casco (mask y=16..233 en x=120..123):
+        # y=13..15 fuera del casco, y=16..17 dentro del casco, con gradiente PSF realista (58 -> 70 -> 77.3 °C)
+        temp[13:18, 120:124] = 58.0
+        temp[14:16, 121:123] = 70.0
+        temp[14, 121] = 77.3
+        # Píxel inválido de origen (alpha=0) dentro del anillo de dilatación de 2 px (y=11..12): NUNCA debe volverse válido
+        alpha[12, 120] = 0.0
+        # Spike aislado de 1 px (55 °C) fuera del casco: debe despicarse y quedar recortado
+        temp[5, 40] = 55.0
+
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        out = capsys.readouterr().out
+        assert "casco convexo de huellas (térmico)" in out
+        assert "protección de focos (>=40.0°C)" in out
+        assert "recorte neto" in out
+
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+
+        # El foco que cruza el borde del casco sobrevive íntegro (incluido su pico 77.3 °C en y=14 fuera del casco)
+        assert arr[14, 121] == pytest.approx(77.3, abs=1e-2)
+        assert np.isfinite(arr[13:18, 120:124]).all()
+        # Su anillo de dilatación de 2 px fuera del casco (y=11..12) se preserva excepto donde alpha original era 0
+        assert arr[11, 121] == pytest.approx(20.0, abs=1e-2)
+        assert np.isnan(arr[12, 120]), "la dilatación de foco jamás debe habilitar píxeles con alpha=0 en ODM"
+        # Fuera del anillo de 2 px (y=10, x=121) y en el spike aislado fuera del casco (y=5, x=40) sí queda recortado
+        assert np.isnan(arr[10, 121])
+        assert np.isnan(arr[5, 40])
+
+        # En RAPTOR_TRIM_THERMAL_HULL=on se fuerza casco puro sin rescate en borde
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "on")
+        T.trim_thermal_native()
+        out_on = capsys.readouterr().out
+        assert "protección de focos" not in out_on
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr_on = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+        assert np.isnan(arr_on[14, 121]), "con RAPTOR_TRIM_THERMAL_HULL=on no debe rescatarse y=14 fuera del casco"
+        assert arr_on[16, 121] == pytest.approx(58.0, abs=1e-2)
+
+    def test_despike_caso_a_fondo_uniforme_45c_elimina_spike_140c(self, tmp_path, monkeypatch):
+        """Caso A: escena caliente uniforme a 45 °C + spike 1 px a 140 °C -> despike lo elimina (~45 °C)."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "off")
+
+        gt, W, H = extent_para(n_lado=4, paso_m=20.0, px=1.0, margen_m=30.0)
+        temp = np.full((H, W), 45.0, dtype=np.float32)
+        cy, cx = H // 2, W // 2
+        temp[cy, cx] = 140.0
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+
+        assert arr[cy, cx] == pytest.approx(45.0, abs=1e-3)
+        assert float(np.nanmax(arr)) == pytest.approx(45.0, abs=1e-3)
+
+    def test_despike_caso_f2_spike_140c_adyacente_a_techo_41c(self, tmp_path, monkeypatch):
+        """Caso F2: fondo 30 °C + techo 41 °C + spike 1 px a 140 °C adyacente al techo -> despike lo elimina (< 50 °C)."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "off")
+
+        gt, W, H = extent_para(n_lado=4, paso_m=20.0, px=1.0, margen_m=30.0)
+        temp = np.full((H, W), 30.0, dtype=np.float32)
+        cy, cx = H // 2, W // 2
+        # Techo caliente 6×6 a 41.0 °C (en su borde med_9x9 = 30.0 °C -> hot_support=True en >=3 vecinos)
+        temp[cy : cy + 6, cx : cx + 6] = 41.0
+        # Spike 1 px a 140 °C pegado al borde exterior del techo y otro en la esquina misma del techo
+        temp[cy - 1, cx + 2] = 140.0
+        temp[cy + 5, cx + 5] = 140.0
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+
+        assert arr[cy - 1, cx + 2] < 50.0
+        assert arr[cy + 5, cx + 5] < 50.0
+        # El resto del techo a 41 °C se conserva intacto
+        assert arr[cy + 2, cx + 2] == pytest.approx(41.0, abs=1e-3)
+        assert arr[cy, cx + 1] == pytest.approx(41.0, abs=1e-3)
+        assert float(np.nanmax(arr)) == pytest.approx(41.0, abs=1e-2)
+
+    def test_cluster_lejano_18px_fuera_del_casco_no_se_rescata(self, tmp_path, monkeypatch, capsys):
+        """Foco 60 °C situado a 18 px fuera del casco sin tocarlo -> NO se rescata."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "auto")
+        monkeypatch.delenv("RAPTOR_THNAT_HOTSPOT_PROTECT_C", raising=False)
+
+        # Con n_lado=6, paso_m=30, margen_m=95 (raster 340×340): mask cubre y≈24..315 (trim ~26% <= 35%)
+        gt, W, H = extent_para(n_lado=6, paso_m=30.0, px=1.0, margen_m=95.0)
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=6, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+        self._set_sparse_points(recon_path, list(np.linspace(2295.0, 2305.0, 60)))
+
+        mask = T._footprint_hull_mask(recon_path, gt, W, H, _wkt(UTM18N))
+        capsys.readouterr()
+        assert mask is not None
+        cx = W // 2
+        y_hull_min = int(np.where(mask[:, cx])[0].min())
+        # Colocamos un clúster 3×4 a 60 °C cuyo borde más cercano queda exactamente 18 px fuera del casco
+        y1 = y_hull_min - 18
+        y0 = y1 - 3
+        assert y0 >= 0, f"margen insuficiente para 18 px fuera del casco (y_hull_min={y_hull_min})"
+        assert not mask[y0:y1, cx : cx + 4].any()
+
+        temp = np.full((H, W), 20.0, dtype=np.float32)
+        temp[y0:y1, cx : cx + 4] = 60.0
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        out = capsys.readouterr().out
+        assert "casco convexo de huellas (térmico)" in out
+        assert "protección de focos" not in out
+
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+
+        assert np.isnan(arr[y0:y1, cx : cx + 4]).all(), "clúster a 18 px fuera del casco no debe rescatarse"
+        assert float(np.nanmax(arr)) == pytest.approx(20.0, abs=1e-2)
+
+    def test_escena_ambiente_45c_casco_recorta_normalmente(self, tmp_path, monkeypatch, capsys):
+        """Escena ambiente uniforme a 45 °C (>= 40 °C): el casco SÍ recorta normalmente y no se anula al 0%."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "auto")
+        monkeypatch.delenv("RAPTOR_THNAT_HOTSPOT_PROTECT_C", raising=False)
+
+        gt, W, H = extent_para(n_lado=4, paso_m=30.0, px=1.0, margen_m=80.0)
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=4, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+        self._set_sparse_points(recon_path, list(np.linspace(2295.0, 2305.0, 50)))
+
+        mask_expected = T._footprint_hull_mask(recon_path, gt, W, H, _wkt(UTM18N))
+        capsys.readouterr()
+        assert mask_expected is not None
+
+        temp = np.full((H, W), 45.0, dtype=np.float32)
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        out = capsys.readouterr().out
+        assert "casco convexo de huellas (térmico)" in out
+        assert "protección de focos" not in out
+
+        ds = gdal.Open(str(tmp_path / "outputs" / "thermal_orthomosaic.tif"))
+        arr = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+
+        kept = np.isfinite(arr)
+        assert np.array_equal(kept, mask_expected), "en escena uniforme a 45 °C el recorte debe coincidir con el casco"
+        trim_frac = 1.0 - (int(kept.sum()) / (W * H))
+        assert 0.05 < trim_frac <= 0.35
+
+    def test_validacion_env_hotspot_protect_c_y_limpieza_hull_geojson(self, tmp_path, monkeypatch, capsys):
+        """RAPTOR_THNAT_HOTSPOT_PROTECT_C fuera de [20, 150] o inválido cae a 40.0 con ⚠; limpia hull_thermal.geojson obsoleto."""
+        monkeypatch.chdir(tmp_path)
+
+        for bad_val in ("0", "-50", "19.9", "150.1", "no-es-numero"):
+            monkeypatch.setenv("RAPTOR_THNAT_HOTSPOT_PROTECT_C", bad_val)
+            val = T._parse_thnat_hotspot_protect_c(40.0)
+            out = capsys.readouterr().out
+            assert val == pytest.approx(40.0)
+            assert "⚠" in out and "RAPTOR_THNAT_HOTSPOT_PROTECT_C" in out
+
+        for ok_val, expected in (("20", 20.0), ("55.5", 55.5), ("150", 150.0)):
+            monkeypatch.setenv("RAPTOR_THNAT_HOTSPOT_PROTECT_C", ok_val)
+            val = T._parse_thnat_hotspot_protect_c(40.0)
+            out = capsys.readouterr().out
+            assert val == pytest.approx(expected)
+            assert "⚠" not in out
+        monkeypatch.delenv("RAPTOR_THNAT_HOTSPOT_PROTECT_C", raising=False)
+
+        # Limpieza de hull_thermal.geojson obsoleto cuando mask is None y cuando no hay superposición
+        gt, W, H = extent_para(n_lado=3, paso_m=30.0, px=1.0, margen_m=40.0)
+        temp = np.full((H, W), 22.0, dtype=np.float32)
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        hull_geojson = tmp_path / "outputs" / "hull_thermal.geojson"
+        hull_geojson.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1) Sin reconstruction.json (mask is None): borra hull_thermal.geojson obsoleto
+        hull_geojson.write_text('{"stale": true}', encoding="utf-8")
+        T.trim_thermal_native()
+        capsys.readouterr()
+        assert not hull_geojson.exists()
+
+        # 2) Con reconstruction.json desplazado lejos (sin superposición con píxeles válidos): borra hull_thermal.geojson
+        recon_path = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(recon_path, n_lado=3, altura=120.0, paso_m=30.0, w=640, h=512, focal=0.85)
+        data = json.loads(open(recon_path, encoding="utf-8").read())
+        data[0]["reference_lla"]["latitude"] += 1.0  # >100 km al norte: 0 px de superposición
+        with open(recon_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        hull_geojson.write_text('{"stale": true}', encoding="utf-8")
+        T.trim_thermal_native()
+        out_no_ov = capsys.readouterr().out
+        assert "no se superpone" in out_no_ov
+        assert not hull_geojson.exists()
+
+    def test_prioridad_reference_agl_rgb_para_casco_y_th_agl_para_guarda_relieve(self, tmp_path, monkeypatch, capsys):
+        """En misión mixta RGB+térmico (tipo M4), _reference_agl_m mantiene prioridad RGB+DSM para el casco,
+        pero la guarda de relieve evalúa contra el AGL propio de la nube térmica (th_agl)."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("RAPTOR_TRIM_THERMAL_HULL", "auto")
+
+        gt, W, H = extent_para(n_lado=4, paso_m=30.0, px=1.0, margen_m=80.0)
+        # RGB a Z=2825 m con DSM a Z=2300 m -> _reference_agl_m() = 525.0 m (0.75 * 525 = 393.75 m > 356 m)
+        rgb_recon = str(tmp_path / "processing" / "rgb_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(rgb_recon, n_lado=4, altura=2825.0, paso_m=30.0, w=4000, h=3000, focal=0.85)
+        dsm_path = tmp_path / "outputs" / "dsm.tif"
+        dsm_path.parent.mkdir(parents=True, exist_ok=True)
+        escribir_raster(str(dsm_path), np.full((H, W), 2300.0, dtype=np.float32), gt, nodata=float("nan"))
+
+        # Térmico a Z=2491 m con puntos en 2300 ± 197.78 m -> th_agl = 191.0 m, p95-p5 = 356.0 m (> 0.75 * 191 = 143.25 m)
+        th_recon = str(tmp_path / "processing" / "thermal_native_odm" / "opensfm" / "reconstruction.json")
+        reconstruccion(th_recon, n_lado=4, altura=2491.0, paso_m=30.0, w=640, h=512, focal=0.85)
+        self._set_sparse_points(th_recon, list(np.linspace(2300.0 - 197.78, 2300.0 + 197.78, 101)))
+
+        assert T._reference_agl_m(recon_path=th_recon) == pytest.approx(525.0, abs=0.5)
+        assert T._estimate_agl_from_reconstruction(th_recon) == pytest.approx(191.0, abs=0.5)
+
+        temp = np.full((H, W), 20.0, dtype=np.float32)
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = tmp_path / "processing" / "thermal_native_odm" / "odm_orthophoto" / "odm_orthophoto.tif"
+        th_src.parent.mkdir(parents=True)
+        escribir_raster(str(th_src), np.stack([temp, alpha]), gt, alpha_last=True, nodata=float("nan"))
+
+        T.trim_thermal_native()
+        out = capsys.readouterr().out
+        assert "relieve fuerte" in out
+        assert "AGL=191.0 m" in out
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. compute_flight_quality.py
