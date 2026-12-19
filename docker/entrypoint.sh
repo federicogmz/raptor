@@ -1803,6 +1803,18 @@ if [[ "$_ANY_SENSOR_OK" -eq 0 && ${#ODM_ORDEN[@]} -gt 0 ]]; then
   exit 1
 fi
 
+# Refresh final de flight_quality.json tras la barrera global de _wait_sensor:
+# en rgb+thermal el térmico suele terminar mucho antes que RGB y el pase
+# temprano del análisis cruzado corrió mientras odm_rgb aún estaba en vuelo
+# (sin reconstruction.json ni dsm.tif/rgb_orthomosaic.tif definitivos).
+if [[ ( "${DO_THERMAL:-0}" -eq 1 && "${RUN_RGB:-0}" -eq 1 && "${_SENSOR_OK[rgb]:-0}" -eq 1 ) \
+   || ( "${DO_THERMAL:-0}" -eq 1 && "${DO_MS:-0}" -eq 1 && "${_SENSOR_OK[multispectral]:-0}" -eq 1 ) ]]; then
+  if ! make flight-quality; then
+    echo "❌ ERROR: falló calidad de vuelo."
+    PIPELINE_HAD_FAILURE=1
+  fi
+fi
+
 # Cobertura vs. área volada (outputs/coverage.json): advierte si la
 # reconstrucción dejó el mosaico recortado muy por debajo del área real
 # volada — el síntoma del bug de planar en terreno con relieve (terminaba
@@ -1909,13 +1921,15 @@ ls -lh outputs/*.tif outputs/indices/*.tif 2>/dev/null | awk '{printf "  %-28s %
 echo "Nubes de puntos en outputs/ (COPC):"
 ls -lh outputs/*.copc.laz 2>/dev/null | awk '{printf "  %-28s %s\n", $NF, $5}' || echo "  (ninguna)"
 echo "Tiles (geovisor/tiles/):"
-TILE_LAYERS="hillshade"
+TILE_LAYERS=""
+[[ -f "outputs/dsm.tif" || -d "geovisor/tiles/hillshade" ]] && TILE_LAYERS="hillshade"
 [[ "$RUN_RGB" -eq 1 ]] && TILE_LAYERS="rgb $TILE_LAYERS"
 [[ "$RUN_THERMAL" -eq 1 ]] && TILE_LAYERS="$TILE_LAYERS thermal"
 [[ "$RUN_MULTISPECTRAL" -eq 1 ]] && TILE_LAYERS="$TILE_LAYERS ndvi gndvi ndre"
 [[ "$DO_DBAND" -eq 1 ]] && TILE_LAYERS="$TILE_LAYERS dband"
 for l in $TILE_LAYERS; do
-  n=$(find "geovisor/tiles/$l" -name '*.png' 2>/dev/null | wc -l)
+  [[ -d "geovisor/tiles/$l" ]] || continue
+  n=$(find "geovisor/tiles/$l" -name '*.png' 2>/dev/null | wc -l || true)
   echo "  $l: ${n} tiles"
 done
 echo "Logs de esta corrida: outputs/logs/ (VERBOSE=1 para ver todo en vivo la próxima)"

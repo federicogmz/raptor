@@ -941,3 +941,254 @@ class TestRaptorCliThermalFlags:
         assert "THERMAL_ORTHO_RES_CM=14.5" in rc
         assert "RAPTOR_THERMAL_NON_DIRP=0" in rc
         assert "RAPTOR_THERMAL_NO_AUTOTUNE=1" in rc
+
+
+# ── 5. Regresiones E2E entrypoint.sh (conteo de tiles y barrera flight-quality) ──
+
+
+class TestEntrypointTileCountAndFlightQualityBarrier:
+    def _bloque_tiles(self) -> str:
+        src = ENTRYPOINT.read_text(encoding="utf-8")
+        ini = src.index('echo "Tiles (geovisor/tiles/):"')
+        fin = src.index('echo "Logs de esta corrida:', ini)
+        return src[ini:fin]
+
+    def _bloque_despacho_hasta_post_barrera(self) -> str:
+        src = ENTRYPOINT.read_text(encoding="utf-8")
+        ini = src.index("_odm_mp() {")
+        fin = src.index("python3 scripts/compute_coverage.py || true", ini)
+        return src[ini:fin]
+
+    def test_conteo_tiles_thermal_only_sin_hillshade_bajo_pipefail_no_dispara_rc1(self, tmp_path: Path):
+        src_txt = ENTRYPOINT.read_text(encoding="utf-8")
+        fn_resumen = _extraer_funcion(src_txt, "resumen_al_salir")
+        bloque_tiles = self._bloque_tiles()
+
+        th_tiles = tmp_path / "geovisor" / "tiles" / "thermal" / "15" / "9632"
+        th_tiles.mkdir(parents=True)
+        for y in (15410, 15411, 15412):
+            (th_tiles / f"{y}.png").write_bytes(b"png")
+
+        (tmp_path / "outputs").mkdir(parents=True)
+        summary_file = tmp_path / "outputs" / "run_summary.json"
+        summary_file.write_text(json.dumps({"ok": True, "exit_code": 0}), encoding="utf-8")
+
+        # Si el bloque abortara con rc=1 bajo pipefail, trap EXIT llamaría a scripts/run_summary.py
+        # sobrescribiendo run_summary.json con ok=False.
+        (tmp_path / "scripts").mkdir(parents=True)
+        (tmp_path / "scripts" / "run_summary.py").write_text(
+            "import json, sys\n"
+            "code = int(sys.argv[1])\n"
+            "open('outputs/run_summary.json', 'w').write(json.dumps({'ok': code == 0, 'exit_code': code}))\n",
+            encoding="utf-8",
+        )
+
+        assert not (tmp_path / "outputs" / "dsm.tif").exists()
+        assert not (tmp_path / "geovisor" / "tiles" / "hillshade").exists()
+
+        guion = f"""
+set -euo pipefail
+cd "{tmp_path}"
+RAPTOR_EN_RUN=1
+{fn_resumen}
+trap resumen_al_salir EXIT
+RUN_RGB=0
+RUN_THERMAL=1
+RUN_MULTISPECTRAL=0
+DO_DBAND=0
+{bloque_tiles}
+"""
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "  thermal: 3 tiles" in r.stdout
+        assert "hillshade" not in r.stdout
+        assert r.stderr == ""
+        saved = json.loads(summary_file.read_text(encoding="utf-8"))
+        assert saved == {"ok": True, "exit_code": 0}
+
+    def test_conteo_tiles_con_dsm_pero_sin_carpeta_hillshade_tampoco_falla(self, tmp_path: Path):
+        bloque_tiles = self._bloque_tiles()
+        (tmp_path / "outputs").mkdir(parents=True)
+        (tmp_path / "outputs" / "dsm.tif").write_bytes(b"dsm")
+        (tmp_path / "geovisor" / "tiles" / "rgb" / "14" / "1").mkdir(parents=True)
+        (tmp_path / "geovisor" / "tiles" / "rgb" / "14" / "1" / "1.png").write_bytes(b"png")
+
+        guion = f"""
+set -euo pipefail
+cd "{tmp_path}"
+RUN_RGB=1
+RUN_THERMAL=1
+RUN_MULTISPECTRAL=0
+DO_DBAND=0
+{bloque_tiles}
+"""
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "  rgb: 1 tiles" in r.stdout
+        assert "hillshade" not in r.stdout
+
+    def test_flight_quality_en_rgb_mas_thermal_corre_despues_de_terminar_rgb(self, tmp_path: Path):
+        bloque = self._bloque_despacho_hasta_post_barrera()
+
+        guion = f"""
+set -uo pipefail
+cd "{tmp_path}"
+mkdir -p outputs/logs processing/rgb_odm/opensfm processing/thermal_native_odm/opensfm scripts
+SKIP_ODM=0
+RUN_RGB=1; RUN_THERMAL=1; RUN_MULTISPECTRAL=0; DO_DBAND=0
+DO_THERMAL=1; DO_MS=0; DO_CONFIANZA=0; DO_TRIM=1
+PRESET=estandar; PRESET_NOMBRE=estandar; PRESET_TITULO=Estándar
+PC_QUALITY=medium; FEAT_QUALITY=high; ODM_RES_CM=4; MIN_FEATURES=8000
+SFM_ALGORITHM=incremental; MATCHER_NEIGHBORS=8
+HYBRID_BA=1; HYBRID_BA_FLAG=(--use-hybrid-bundle-adjustment)
+FAST_ORTHOPHOTO_RGB=0; FAST_ORTHOPHOTO_THERMAL=0; PREP_SPLIT=2
+STAGE=0
+stage_begin() {{ STAGE=$((STAGE + 1)); }}
+pipeline_progress_done() {{ :; }}
+publish_partial() {{ :; }}
+nproc() {{ echo 16; }}
+T0=$(date +%s%N)
+marca() {{ echo "EVT $1 $(( ($(date +%s%N) - T0) / 1000000 ))" >> "{tmp_path}/eventos.log"; }}
+python3() {{
+  if [[ "$1" == "scripts/hardware.py" ]]; then
+    printf '2\\n4 4\\n4 4\\n'
+    return 0
+  fi
+  return 0
+}}
+run_odm() {{
+  local lbl="$1"
+  if [[ "$lbl" == "thermal" ]]; then
+    : > processing/thermal_native_odm/opensfm/reconstruction.json
+    marca "thermal_odm_done"
+  elif [[ "$lbl" == "rgb" ]]; then
+    : > processing/rgb_odm/img_list.txt
+    sleep 0.35
+    : > processing/rgb_odm/opensfm/reconstruction.json
+    marca "rgb_odm_done"
+  fi
+  return 0
+}}
+make() {{
+  case "$1" in
+    clean-dsm) : > outputs/dsm.tif ;;
+    trim-edges-rgb) : > outputs/rgb_orthomosaic.tif; marca "rgb_post_done" ;;
+    trim-edges-thermal) : > outputs/thermal_orthomosaic.tif; marca "thermal_post_done" ;;
+    flight-quality)
+      local has_rgb_recon=0 has_dsm=0 has_rgb_ortho=0 has_th_ortho=0
+      [[ -f processing/rgb_odm/opensfm/reconstruction.json ]] && has_rgb_recon=1
+      [[ -f outputs/dsm.tif ]] && has_dsm=1
+      [[ -f outputs/rgb_orthomosaic.tif ]] && has_rgb_ortho=1
+      [[ -f outputs/thermal_orthomosaic.tif ]] && has_th_ortho=1
+      echo "FQ recon=${{has_rgb_recon}} dsm=${{has_dsm}} rgb=${{has_rgb_ortho}} th=${{has_th_ortho}}" >> "{tmp_path}/fq_calls.log"
+      marca "flight_quality"
+      ;;
+    *) : ;;
+  esac
+  return 0
+}}
+{bloque}
+echo "PIPELINE_HAD_FAILURE=$PIPELINE_HAD_FAILURE"
+"""
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "PIPELINE_HAD_FAILURE=0" in r.stdout
+
+        fq_calls = (tmp_path / "fq_calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(fq_calls) >= 1
+        # La última ejecución de flight-quality DEBE ver RGB + DSM + térmico ya terminados
+        assert fq_calls[-1] == "FQ recon=1 dsm=1 rgb=1 th=1", fq_calls
+
+        eventos = [ln.split() for ln in (tmp_path / "eventos.log").read_text(encoding="utf-8").splitlines()]
+        t_rgb_post = max(int(t) for _, ev, t in eventos if ev == "rgb_post_done")
+        t_last_fq = [int(t) for _, ev, t in eventos if ev == "flight_quality"][-1]
+        idx_rgb_post = max(i for i, (_, ev, _) in enumerate(eventos) if ev == "rgb_post_done")
+        idx_last_fq = max(i for i, (_, ev, _) in enumerate(eventos) if ev == "flight_quality")
+        assert idx_last_fq > idx_rgb_post, eventos
+        assert t_last_fq >= t_rgb_post, eventos
+
+    def test_flight_quality_en_thermal_only_no_se_duplica_tras_barrera(self, tmp_path: Path):
+        bloque = self._bloque_despacho_hasta_post_barrera()
+
+        guion = f"""
+set -uo pipefail
+cd "{tmp_path}"
+mkdir -p outputs/logs processing/thermal_native_odm/opensfm scripts
+SKIP_ODM=0
+RUN_RGB=0; RUN_THERMAL=1; RUN_MULTISPECTRAL=0; DO_DBAND=0
+DO_THERMAL=1; DO_MS=0; DO_CONFIANZA=0; DO_TRIM=1
+PRESET=estandar; PRESET_NOMBRE=estandar; PRESET_TITULO=Estándar
+PC_QUALITY=medium; FEAT_QUALITY=high; ODM_RES_CM=4; MIN_FEATURES=8000
+SFM_ALGORITHM=incremental; MATCHER_NEIGHBORS=8
+HYBRID_BA=1; HYBRID_BA_FLAG=(--use-hybrid-bundle-adjustment)
+FAST_ORTHOPHOTO_RGB=0; FAST_ORTHOPHOTO_THERMAL=0; PREP_SPLIT=2
+THERMAL_BACKEND=flir_rjpeg_native
+STAGE=0
+stage_begin() {{ STAGE=$((STAGE + 1)); }}
+pipeline_progress_done() {{ :; }}
+publish_partial() {{ :; }}
+nproc() {{ echo 8; }}
+python3() {{
+  if [[ "$1" == "scripts/hardware.py" ]]; then
+    printf '1\\n4\\n4\\n'
+    return 0
+  fi
+  return 0
+}}
+run_odm() {{ : > processing/thermal_native_odm/opensfm/reconstruction.json; return 0; }}
+make() {{
+  if [[ "$1" == "flight-quality" ]]; then
+    echo "FQ_CALL" >> "{tmp_path}/fq_thermal_only.log"
+  fi
+  return 0
+}}
+{bloque}
+echo "PIPELINE_HAD_FAILURE=$PIPELINE_HAD_FAILURE"
+"""
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "PIPELINE_HAD_FAILURE=0" in r.stdout
+        calls = (tmp_path / "fq_thermal_only.log").read_text(encoding="utf-8").splitlines()
+        assert calls == ["FQ_CALL"]
+
+    def test_flight_quality_en_rgb_only_no_invoca_flight_quality(self, tmp_path: Path):
+        bloque = self._bloque_despacho_hasta_post_barrera()
+
+        guion = f"""
+set -uo pipefail
+cd "{tmp_path}"
+mkdir -p outputs/logs processing/rgb_odm/opensfm scripts
+SKIP_ODM=0
+RUN_RGB=1; RUN_THERMAL=0; RUN_MULTISPECTRAL=0; DO_DBAND=0
+DO_THERMAL=0; DO_MS=0; DO_CONFIANZA=0; DO_TRIM=1
+PRESET=estandar; PRESET_NOMBRE=estandar; PRESET_TITULO=Estándar
+PC_QUALITY=medium; FEAT_QUALITY=high; ODM_RES_CM=4; MIN_FEATURES=8000
+SFM_ALGORITHM=incremental; MATCHER_NEIGHBORS=8
+HYBRID_BA=1; HYBRID_BA_FLAG=(--use-hybrid-bundle-adjustment)
+FAST_ORTHOPHOTO_RGB=0; FAST_ORTHOPHOTO_THERMAL=0; PREP_SPLIT=2
+STAGE=0
+stage_begin() {{ STAGE=$((STAGE + 1)); }}
+pipeline_progress_done() {{ :; }}
+publish_partial() {{ :; }}
+nproc() {{ echo 8; }}
+python3() {{
+  if [[ "$1" == "scripts/hardware.py" ]]; then
+    printf '1\\n4\\n4\\n'
+    return 0
+  fi
+  return 0
+}}
+run_odm() {{ : > processing/rgb_odm/opensfm/reconstruction.json; return 0; }}
+make() {{
+  if [[ "$1" == "flight-quality" ]]; then
+    echo "FQ_CALL" >> "{tmp_path}/fq_rgb_only.log"
+  fi
+  return 0
+}}
+{bloque}
+echo "PIPELINE_HAD_FAILURE=$PIPELINE_HAD_FAILURE"
+"""
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "PIPELINE_HAD_FAILURE=0" in r.stdout
+        assert not (tmp_path / "fq_rgb_only.log").exists()

@@ -430,28 +430,151 @@ class TestComputeFlightQualityThermalOnly:
 
         assert compute_flight_quality._equipo() is None
 
-        # Fallback 2: .raptor_thermal_meta.json cuando no hay images.json
+        # Fallback final: thermal_native_odm/images.json cuando NO hay .raptor_thermal_meta.json
+        th_imgs = th_dir / "images.json"
+        th_imgs.write_text(json.dumps([{"camera_make": "DJI", "camera_model": "ZH20T"}]), encoding="utf-8")
+        assert compute_flight_quality._equipo() == "DJI Zenmuse H20T"
+
+        # Si .raptor_thermal_meta.json existe pero está vacío / sin sensor_profile, cae a images.json
         meta = th_dir / ".raptor_thermal_meta.json"
+        meta.write_text(json.dumps({"backend": "dji_dirp", "sensor_profile": None}), encoding="utf-8")
+        assert compute_flight_quality._equipo() == "DJI Zenmuse H20T"
+
+        # Cuando existen AMBOS images.json (con tag sintético ZH20T para ODM) y
+        # .raptor_thermal_meta.json con el sensor real, gana .raptor_thermal_meta.json
+        meta.write_text(
+            json.dumps({"sensor_profile": {"make": "DJI", "model": "FLIR"}}),
+            encoding="utf-8",
+        )
+        assert compute_flight_quality._equipo() == "DJI FLIR"
+
         meta.write_text(
             json.dumps({"sensor_profile": {"make": "FLIR", "model": "Vue Pro R"}}),
             encoding="utf-8",
         )
         assert compute_flight_quality._equipo() == "FLIR Vue Pro R"
 
-        # images.json sin cámara -> cae igual a .raptor_thermal_meta.json
-        th_imgs = th_dir / "images.json"
-        th_imgs.write_text(json.dumps([{"camera_make": "", "camera_model": ""}]), encoding="utf-8")
-        assert compute_flight_quality._equipo() == "FLIR Vue Pro R"
+        meta.write_text(
+            json.dumps({"sensor_profile": {"make": "MicaSense", "model": "Altum"}}),
+            encoding="utf-8",
+        )
+        assert compute_flight_quality._equipo() == "MicaSense Altum"
 
-        # Fallback 1: thermal_native_odm/images.json con cámara válida
-        th_imgs.write_text(json.dumps([{"camera_make": "DJI", "camera_model": "ZH20T"}]), encoding="utf-8")
-        assert compute_flight_quality._equipo() == "DJI Zenmuse H20T"
+        # En dji_dirp thermal-only (donde images.json siempre trae ZH20T sintético),
+        # .raptor_thermal_meta.json distingue M3T / M30T / H20T reales
+        for dji_model, expected_label in (
+            ("M3T", "DJI Mavic 3T"),
+            ("M30T", "DJI Matrice 30T"),
+            ("H20T", "DJI Zenmuse H20T"),
+            ("ZH20T", "DJI Zenmuse H20T"),
+        ):
+            meta.write_text(
+                json.dumps({"sensor_profile": {"name": "dji_m3t_h20t_640", "make": "DJI", "model": dji_model}}),
+                encoding="utf-8",
+            )
+            assert compute_flight_quality._equipo() == expected_label
 
         # Prioridad principal: rgb_odm/images.json cuando existe
         rgb_dir = tmp_path / "processing" / "rgb_odm"
         rgb_dir.mkdir(parents=True)
         (rgb_dir / "images.json").write_text(
             json.dumps([{"camera_make": "DJI", "camera_model": "M3T"}]), encoding="utf-8"
+        )
+        meta.write_text(
+            json.dumps({"sensor_profile": {"make": "DJI", "model": "FLIR"}}),
+            encoding="utf-8",
+        )
+        assert compute_flight_quality._equipo() == "DJI Mavic 3T"
+
+    def test_format_equipo_numerico_y_sensor_profile_sin_model_cae_a_siguiente_fuente(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert compute_flight_quality._format_equipo("FLIR", 640) == "FLIR 640"
+        assert compute_flight_quality._format_equipo(123, 456.0) == "123 456.0"
+
+        th_dir = tmp_path / "processing" / "thermal_native_odm"
+        th_dir.mkdir(parents=True)
+        (th_dir / ".raptor_thermal_meta.json").write_text(
+            json.dumps({"sensor_profile": {"make": "DJI", "model": ""}}),
+            encoding="utf-8",
+        )
+        (th_dir / ".raptor_src_exif.exif_cache.json").write_text(
+            json.dumps(
+                {
+                    "entries": {
+                        "DJI_0001_T.JPG": {"exif": {"Make": "DJI", "Model": "M3T"}},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert compute_flight_quality._equipo() == "DJI Mavic 3T"
+
+        # También cae a thermal_native_odm/images.json si no hay caché EXIF de fuentes
+        (th_dir / ".raptor_src_exif.exif_cache.json").unlink()
+        (th_dir / "images.json").write_text(
+            json.dumps([{"camera_make": "DJI", "camera_model": "ZH20T"}]),
+            encoding="utf-8",
+        )
+        assert compute_flight_quality._equipo() == "DJI Zenmuse H20T"
+
+    def test_equipo_radiometric_tiff_y_dji_dirp_integrado_con_prepare_thermal_native(self, tmp_path, monkeypatch):
+        import shutil
+        import subprocess
+        import prepare_thermal_native_odm
+
+        if not shutil.which("exiftool"):
+            pytest.skip("exiftool requerido para prueba de integración EXIF")
+
+        monkeypatch.chdir(tmp_path)
+        data_th = tmp_path / "data" / "termica_mosaico"
+        data_th.mkdir(parents=True)
+
+        # 1) radiometric_tiff con Make=DJI, Model=FLIR (prepare_thermal_native_odm reetiqueta staged a ZH20T)
+        src_tif = data_th / "XT_0001.tif"
+        ds = gdal.GetDriverByName("GTiff").Create(str(src_tif), 336, 256, 1, gdal.GDT_Float32)
+        ds.GetRasterBand(1).WriteArray(np.full((256, 336), 23.5, dtype=np.float32))
+        ds = None
+        subprocess.run(
+            ["exiftool", "-overwrite_original", "-Make=DJI", "-Model=FLIR", str(src_tif)],
+            check=True,
+            capture_output=True,
+        )
+
+        prepare_thermal_native_odm.main()
+        # ODM luego escribe images.json leyendo el TIFF staged (Make=DJI, Model=ZH20T)
+        th_dir = tmp_path / "processing" / "thermal_native_odm"
+        (th_dir / "images.json").write_text(
+            json.dumps([{"camera_make": "DJI", "camera_model": "ZH20T"}]),
+            encoding="utf-8",
+        )
+        assert compute_flight_quality._equipo() == "DJI FLIR"
+
+        # 2) dji_dirp con Make=DJI, Model=M3T (prepare_thermal_native_odm también reetiqueta staged a ZH20T)
+        src_tif.unlink()
+        sdk_raw = tmp_path / "preprocessing" / "thermal_dji_sdk"
+        sdk_raw.mkdir(parents=True)
+        dji_tif = sdk_raw / "DJI_0001_T.tif"
+        ds2 = gdal.GetDriverByName("GTiff").Create(str(dji_tif), 640, 512, 1, gdal.GDT_Float32)
+        ds2.GetRasterBand(1).WriteArray(np.full((512, 640), 24.0, dtype=np.float32))
+        ds2 = None
+        subprocess.run(
+            ["exiftool", "-overwrite_original", "-Make=DJI", "-Model=M3T", str(dji_tif)],
+            check=True,
+            capture_output=True,
+        )
+        mem = gdal.GetDriverByName("MEM").Create("", 640, 512, 3, gdal.GDT_Byte)
+        gdal.GetDriverByName("JPEG").CreateCopy(str(data_th / "DJI_0001_T.JPG"), mem)
+        mem = None
+        subprocess.run(
+            ["exiftool", "-overwrite_original", "-Make=DJI", "-Model=M3T", str(data_th / "DJI_0001_T.JPG")],
+            check=True,
+            capture_output=True,
+        )
+
+        prepare_thermal_native_odm.main()
+        (th_dir / "images.json").write_text(
+            json.dumps([{"camera_make": "DJI", "camera_model": "ZH20T"}]),
+            encoding="utf-8",
         )
         assert compute_flight_quality._equipo() == "DJI Mavic 3T"
 

@@ -66,6 +66,7 @@ from core.thermal_sensors import (  # noqa: E402
     detect_thermal_backend,
     estimate_thermal_odm_overrides,
     has_odm_lwir_band_tag,
+    inspect_image_thermal,
     is_low_res_thermal_sensor,
     is_thermal_image,
     lookup_thermal_sensor_profile,
@@ -300,6 +301,68 @@ def _median_relative_alt(registros: list[tuple[str, dict]]) -> Optional[float]:
     return round(float(median(alts)), 3) if alts else None
 
 
+def _extract_source_make_model(
+    registros_src: Optional[list[tuple[str, dict]]] = None,
+    candidate_paths: Optional[list[str]] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Obtiene (Make, Model) reales de las imágenes fuente antes de etiquetar ZH20T."""
+    if registros_src:
+        for _nombre, exif in registros_src:
+            if not isinstance(exif, dict):
+                continue
+            mk = str(exif.get("Make") or "").strip()
+            md = str(exif.get("Model") or "").strip()
+            if mk or md:
+                return mk or None, md or None
+
+    for path in candidate_paths or ():
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            insp = inspect_image_thermal(path)
+            mk = str(insp.make or "").strip()
+            md = str(insp.model or "").strip()
+            if mk or md:
+                return mk or None, md or None
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(
+                ["exiftool", "-j", "-n", "-Make", "-Model", path],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if r.returncode == 0:
+                items = json.loads(r.stdout)
+                if items and isinstance(items[0], dict):
+                    mk = str(items[0].get("Make") or "").strip()
+                    md = str(items[0].get("Model") or "").strip()
+                    if mk or md:
+                        return mk or None, md or None
+        except Exception:
+            pass
+    return None, None
+
+
+def _build_sensor_profile_meta(
+    profile_name: Optional[str],
+    make: Optional[str],
+    model: Optional[str],
+) -> Optional[dict]:
+    pname = str(profile_name or "").strip() or None
+    mk = str(make or "").strip() or None
+    md = str(model or "").strip() or None
+    if not pname and not mk and not md:
+        return None
+    out: dict[str, Optional[str]] = {"name": pname}
+    if mk:
+        out["make"] = mk
+    if md:
+        out["model"] = md
+    return out
+
+
 def _discover_backend_and_sources() -> tuple[str, str, list[str]]:
     env_override = os.environ.get("THERMAL_BACKEND", "").strip().lower()
     if env_override and env_override != "auto" and env_override not in VALID_BACKENDS:
@@ -465,15 +528,32 @@ def _prepare_dji_dirp(
     med_rel_alt = _median_relative_alt(registros_staged)
 
     seed_written = False
+    registros_src_dirp = None
     if os.environ.get("RAPTOR_THERMAL_SEED_DIRP", "0").strip() == "1":
         src_cache = os.path.join(output_dir, ".raptor_src_exif")
-        registros_src, _ = recolectar_exif(src_files, src_cache, NPROCS, etiqueta="fuentes térmicas DIRP")
+        registros_src_dirp, _ = recolectar_exif(src_files, src_cache, NPROCS, etiqueta="fuentes térmicas DIRP")
         seed_written = escribir_thermal_camera_seed(
-            registros_src, registros_staged, seed_path, etiqueta="imágenes térmicas DIRP"
+            registros_src_dirp, registros_staged, seed_path, etiqueta="imágenes térmicas DIRP"
         )
     else:
         if os.path.isfile(seed_path):
             os.unlink(seed_path)
+
+    dirp_candidates: list[str] = []
+    if os.path.isdir(DATA_THERMAL):
+        for fname in sorted(os.listdir(DATA_THERMAL)):
+            if fname.startswith("."):
+                continue
+            low = fname.lower()
+            if low.endswith((".jpg", ".jpeg", ".tif", ".tiff")) and not os.path.splitext(low)[0].endswith("_mask"):
+                dirp_candidates.append(os.path.join(DATA_THERMAL, fname))
+                break
+    raw_tiffs = _list_tiffs(SRC_RAW)
+    if raw_tiffs:
+        dirp_candidates.append(raw_tiffs[0])
+    if src_files:
+        dirp_candidates.append(src_files[0])
+    src_make, src_model = _extract_source_make_model(registros_src_dirp, dirp_candidates)
 
     _write_json_atomic(
         meta_path,
@@ -484,7 +564,11 @@ def _prepare_dji_dirp(
             "gps_count": con_gps,
             "width": w_img,
             "height": h_img,
-            "sensor_profile": "dji_m3t_h20t_640" if (w_img, h_img) == (640, 512) else None,
+            "sensor_profile": _build_sensor_profile_meta(
+                "dji_m3t_h20t_640" if (w_img, h_img) == (640, 512) else None,
+                src_make,
+                src_model,
+            ),
             "low_res_sensor": False,
             "focal_ratio": None,
             "focal_source": "frozen_dji_dirp",
@@ -621,6 +705,8 @@ def _prepare_flir_rjpeg(
         backend=BACKEND_FLIR_RJPEG,
     )
 
+    src_make, src_model = _extract_source_make_model(registros_src, src_files)
+
     _write_json_atomic(
         meta_path,
         {
@@ -630,7 +716,11 @@ def _prepare_flir_rjpeg(
             "gps_count": con_gps,
             "width": w_img,
             "height": h_img,
-            "sensor_profile": profile.name if profile is not None else None,
+            "sensor_profile": _build_sensor_profile_meta(
+                profile.name if profile is not None else None,
+                src_make,
+                src_model,
+            ),
             "low_res_sensor": low_res,
             "focal_ratio": round(focal_ratio, 6) if focal_ratio is not None else None,
             "focal_source": focal_source,
@@ -956,6 +1046,8 @@ def _prepare_radiometric_tiff(
         backend=BACKEND_RADIOMETRIC_TIFF,
     )
 
+    src_make, src_model = _extract_source_make_model(registros_src, ordered_src_files)
+
     _write_json_atomic(
         meta_path,
         {
@@ -966,7 +1058,11 @@ def _prepare_radiometric_tiff(
             "gps_count": con_gps,
             "width": w_img,
             "height": h_img,
-            "sensor_profile": matched_profile.name if matched_profile is not None else None,
+            "sensor_profile": _build_sensor_profile_meta(
+                matched_profile.name if matched_profile is not None else None,
+                src_make,
+                src_model,
+            ),
             "low_res_sensor": low_res,
             "focal_ratio": round(med_focal, 6) if med_focal is not None else None,
             "focal_source": focal_src_label,
