@@ -85,13 +85,28 @@ def _hull_vuelo():
 
 
 def _valid_mask(ds):
-    """Máscara de \"píxel con dato real\" de un ortomosaico: la última banda
-    (el alpha, donde lo hay) con valor > 0 y finito. Mismo criterio que
-    run_summary.py::_info_raster."""
+    """Máscara de "píxel con dato real" de un ortomosaico.
+
+    - Rasters monobanda de punto flotante sin canal alpha (p. ej. térmico en °C):
+      finito y distinto de nodata (conserva valores <= 0 °C como dato válido).
+    - Rasters multibanda (última banda = alpha) o enteros de clases: finito y > 0.
+    Mismo criterio que run_summary.py::_info_raster.
+    """
     band = ds.GetRasterBand(ds.RasterCount)
     arr = band.ReadAsArray()
     if arr is None:
         return np.zeros((ds.RasterYSize, ds.RasterXSize), dtype=bool)
+    is_float_single = (
+        ds.RasterCount == 1
+        and band.DataType in (gdal.GDT_Float32, gdal.GDT_Float64)
+        and band.GetColorInterpretation() != gdal.GCI_AlphaBand
+    )
+    if is_float_single:
+        valid = np.isfinite(arr)
+        nodata = band.GetNoDataValue()
+        if nodata is not None and np.isfinite(nodata):
+            valid &= arr != arr.dtype.type(nodata)
+        return valid
     return np.isfinite(arr) & (arr > 0)
 
 

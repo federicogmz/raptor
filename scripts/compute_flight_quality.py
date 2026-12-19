@@ -69,15 +69,18 @@ SENSORES = [
 ]
 
 # EXIF Model -> nombre de equipo legible. "ZH20T" es el Model REAL de un
-# Zenmuse H20T (Make=DJI, Model=ZH20T) — nunca se lee del proyecto térmico,
-# porque prepare_thermal_native_odm.py fuerza ese mismo string en CUALQUIER
-# misión para disparar la calibración nativa de ODM (ver ese script); la
-# fuente confiable es siempre el proyecto RGB, que no se toca.
+# Zenmuse H20T (Make=DJI, Model=ZH20T), pero prepare_thermal_native_odm.py
+# también fuerza ese mismo string en proyectos térmicos para disparar la
+# calibración nativa de ODM; por eso en misiones sin RGB se consulta primero
+# .raptor_thermal_meta.json (sensor_profile.make + sensor_profile.model).
 EQUIPO_POR_MODEL = {
     "ZH20T": "DJI Zenmuse H20T",
     "H20T": "DJI Zenmuse H20T",
+    "ZH30T": "DJI Zenmuse H30T",
+    "H30T": "DJI Zenmuse H30T",
     "M3T": "DJI Mavic 3T",
     "M3M": "DJI Mavic 3M",
+    "M30T": "DJI Matrice 30T",
 }
 
 
@@ -93,10 +96,14 @@ def _reconstruccion_por_sensor():
             capturadas = sum(1 for line in f if line.strip())
         reconstruidas = 0
         if os.path.isfile(recon_path):
-            with open(recon_path) as f:
-                data = json.load(f)
-            rec = data[0] if isinstance(data, list) else data
-            reconstruidas = len(rec.get("shots", {}))
+            try:
+                with open(recon_path) as f:
+                    data = json.load(f)
+                rec = data[0] if isinstance(data, list) else data
+                if isinstance(rec, dict):
+                    reconstruidas = len(rec.get("shots", {}))
+            except (OSError, json.JSONDecodeError, ValueError, IndexError):
+                reconstruidas = 0
         if capturadas:
             out[nombre] = {
                 "capturadas": capturadas,
@@ -106,22 +113,92 @@ def _reconstruccion_por_sensor():
     return out
 
 
-def _equipo():
-    """Make/Model EXIF real, leído SIEMPRE del proyecto RGB (nunca del
-    térmico, forzado a Model=ZH20T sin importar la cámara real — ver
-    docstring del módulo)."""
-    images_json = "processing/rgb_odm/images.json"
-    if not os.path.isfile(images_json):
-        return None
-    with open(images_json) as f:
-        imgs = json.load(f)
-    if not imgs:
-        return None
-    make = (imgs[0].get("camera_make") or "").strip()
-    model = (imgs[0].get("camera_model") or "").strip()
+def _format_equipo(make, model):
+    make = str(make or "").strip()
+    model = str(model or "").strip()
     if not make and not model:
         return None
-    return EQUIPO_POR_MODEL.get(model, f"{make} {model}".strip())
+    if model in EQUIPO_POR_MODEL:
+        return EQUIPO_POR_MODEL[model]
+    if make and model and model.lower().startswith(make.lower() + " "):
+        return model
+    return f"{make} {model}".strip()
+
+
+def _equipo_desde_images_json(path):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            imgs = json.load(f)
+    except Exception:
+        return None
+    if not imgs or not isinstance(imgs, list) or not isinstance(imgs[0], dict):
+        return None
+    return _format_equipo(imgs[0].get("camera_make"), imgs[0].get("camera_model"))
+
+
+def _equipo_desde_thermal_meta(meta_path="processing/thermal_native_odm/.raptor_thermal_meta.json"):
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    sp = meta.get("sensor_profile")
+    if isinstance(sp, dict):
+        sp_model = str(sp.get("model") or "").strip()
+        if sp_model:
+            eq = _format_equipo(sp.get("make"), sp_model)
+            if eq:
+                return eq
+    return _format_equipo(meta.get("camera_make"), meta.get("camera_model"))
+
+
+def _equipo_desde_src_exif_cache(cache_path="processing/thermal_native_odm/.raptor_src_exif.exif_cache.json"):
+    if not os.path.isfile(cache_path):
+        return None
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return None
+    for nombre in sorted(entries):
+        item = entries.get(nombre)
+        exif = item.get("exif") if isinstance(item, dict) else None
+        if isinstance(exif, dict):
+            eq = _format_equipo(exif.get("Make"), exif.get("Model"))
+            if eq:
+                return eq
+    return None
+
+
+def _equipo():
+    """Make/Model EXIF real. Prioriza el proyecto RGB (sin tags reescritos);
+    en misiones thermal-only consulta PRIMERO .raptor_thermal_meta.json
+    (sensor_profile.make + sensor_profile.model, antes de que
+    prepare_thermal_native_odm.py fuerce Make=DJI, Model=ZH20T para ODM),
+    luego el caché EXIF de fuentes térmicas originales si existe, y solo si
+    faltan o están vacíos cae a thermal_native_odm/images.json."""
+    eq = _equipo_desde_images_json("processing/rgb_odm/images.json")
+    if eq:
+        return eq
+
+    eq = _equipo_desde_thermal_meta()
+    if eq:
+        return eq
+
+    eq = _equipo_desde_src_exif_cache()
+    if eq:
+        return eq
+
+    return _equipo_desde_images_json("processing/thermal_native_odm/images.json")
 
 
 def _haversine_m(lon1, lat1, lon2, lat2):
@@ -259,6 +336,7 @@ def main():
         "calidad": _calidad(recon_pct_min, solape_p50, velocidad_media),
     }
 
+    os.makedirs(os.path.dirname(OUT_PATH) or ".", exist_ok=True)
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         json.dump(resultado, f, ensure_ascii=False, indent=2)
     try:

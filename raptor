@@ -260,11 +260,15 @@ uso_run() {
 Uso: ./raptor run [opciones]
 
 Entrada (al menos una):
-  --input DIR              Carpeta del vuelo RGB/térmico (M3T/H20T)
+  --input DIR              Carpeta del vuelo RGB y/o térmico (DJI/FLIR/TIFF)
   --input-ms DIR           Carpeta del vuelo multiespectral (M3M)
 
 Procesamiento:
-  --mode MODO              rgb+thermal (default) | rgb | none
+  --mode MODO              2.5d (default) | 3d | rgb+thermal | rgb | thermal | none
+  --thermal-backend TIPO   Backend térmico: auto (default) | dji_dirp |
+                           flir_rjpeg_native | radiometric_tiff
+  --thermal-res-cm CM      Resolución del ortomosaico térmico en cm/px (> 0;
+                           sobreescribe el GSD autotune y el techo del preset)
   --preset NOMBRE          Qué tan fino y cuánto tarda. Default: cartografico.
                              tactico       respuesta inmediata en campo
                              cartografico  la entrega normal de una misión
@@ -349,6 +353,7 @@ cmd_run() {
   local input="" input_ms="" export_dir="" runs="$PWD/runs"
   local mode="2.5d" preset="" quality="" terreno="plano" reuse=0 verbose=0 json=0 serve=0 port=8080 subsample=0
   local products="all" epsg="source" rfmt="cog" vfmt="geojson" concurrency=""
+  local thermal_backend="" thermal_res_cm=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -361,6 +366,8 @@ cmd_run() {
       --export-vector-format)  vfmt="$2"; shift 2 ;;
       --runs)                  runs="$2"; shift 2 ;;
       --mode)                  mode="$2"; shift 2 ;;
+      --thermal-backend)       [[ $# -ge 2 ]] || morir "--thermal-backend requiere un valor"; thermal_backend="$2"; shift 2 ;;
+      --thermal-res-cm)        [[ $# -ge 2 ]] || morir "--thermal-res-cm requiere un valor"; thermal_res_cm="$2"; shift 2 ;;
       --preset)                preset="$2"; shift 2 ;;
       --quality)               quality="$2"; shift 2 ;;
       --terreno)               terreno="$2"; shift 2 ;;
@@ -378,8 +385,18 @@ cmd_run() {
   done
 
   [[ -z "$input" && -z "$input_ms" ]] && morir "hace falta --input y/o --input-ms  (./raptor run --help)"
-  case "$mode" in 2.5d|3d|zenith|rgb|rgb+thermal|thermal|none) ;; *) morir "--mode inválido: $mode (2.5d, 3d, rgb+thermal, rgb o none)" ;; esac
+  case "$mode" in 2.5d|3d|zenith|rgb|rgb+thermal|thermal|thermal-convert|none) ;; *) morir "--mode inválido: $mode (2.5d, 3d, rgb+thermal, rgb, thermal o none)" ;; esac
   [[ -z "$input" && "$mode" != "none" ]] && morir "sin --input, --mode tiene que ser 'none' (solo multiespectral)"
+  if [[ -n "$thermal_backend" ]]; then
+    case "$thermal_backend" in
+      auto|dji_dirp|flir_rjpeg_native|radiometric_tiff) ;;
+      *) morir "--thermal-backend inválido: $thermal_backend (auto, dji_dirp, flir_rjpeg_native o radiometric_tiff)" ;;
+    esac
+  fi
+  if [[ -n "$thermal_res_cm" ]]; then
+    [[ "$thermal_res_cm" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ && "$thermal_res_cm" =~ [1-9] ]] \
+      || morir "--thermal-res-cm tiene que ser un número positivo > 0 (recibido: $thermal_res_cm)"
+  fi
   # --preset gana; --quality N sigue aceptándose (se mapea adentro del
   # contenedor, ver PRESET en docker/entrypoint.sh). El nombre en sí lo valida
   # scripts/hardware.py, que es donde vive la tabla — replicar la lista acá
@@ -399,9 +416,21 @@ cmd_run() {
 
   local args=(--rm --init -e "MODE=$mode" -e "SKIP_ODM=$reuse" -e "VERBOSE=$verbose" -e "PRESET=$preset" -e "TERRENO=$terreno" -e "SUB_SAMPLE=$subsample")
   [[ -n "$concurrency" ]] && args+=(-e "MAX_CONCURRENCY=$concurrency")
+  if [[ -n "$thermal_backend" ]]; then
+    args+=(-e "THERMAL_BACKEND=$thermal_backend")
+  elif [[ -n "${THERMAL_BACKEND:-}" ]]; then
+    args+=(-e "THERMAL_BACKEND=${THERMAL_BACKEND}")
+  fi
+  if [[ -n "$thermal_res_cm" ]]; then
+    args+=(-e "THERMAL_ORTHO_RES_CM=$thermal_res_cm")
+  elif [[ -n "${THERMAL_ORTHO_RES_CM:-}" ]]; then
+    args+=(-e "THERMAL_ORTHO_RES_CM=${THERMAL_ORTHO_RES_CM}")
+  fi
   [[ -n "${RAPTOR_OPTIMIZE_DISK:-}" ]] && args+=(-e "RAPTOR_OPTIMIZE_DISK=${RAPTOR_OPTIMIZE_DISK}")
   [[ -n "${RAPTOR_FORCE_ODM:-}" ]] && args+=(-e "RAPTOR_FORCE_ODM=${RAPTOR_FORCE_ODM}")
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
+  [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
+  [[ -n "${RAPTOR_THERMAL_NO_AUTOTUNE:-}" ]] && args+=(-e "RAPTOR_THERMAL_NO_AUTOTUNE=${RAPTOR_THERMAL_NO_AUTOTUNE}")
 
   if [[ -n "$input" ]]; then
     input="$(abs "$input")"
@@ -450,6 +479,7 @@ cmd_run() {
   # esto falla, no bloquea el procesamiento real que es lo que importa.
   asegurar_docker
   local est_args=(--rm -e "PRESET=$preset" -e "MODE=$mode" -e "TERRENO=$terreno" -e "SUB_SAMPLE=$subsample")
+  [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && est_args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
   [[ -n "$input" ]] && est_args+=(-v "$input:$C_INPUT:ro")
   [[ -n "$input_ms" ]] && est_args+=(-v "$input_ms:$C_INPUT_MS:ro")
   docker run "${est_args[@]}" "$IMAGE" quality-estimate 2>/dev/null || true
@@ -515,6 +545,8 @@ EOF
   [[ -n "${RAPTOR_OPTIMIZE_DISK:-}" ]] && args+=(-e "RAPTOR_OPTIMIZE_DISK=${RAPTOR_OPTIMIZE_DISK}")
   [[ -n "${RAPTOR_FORCE_ODM:-}" ]] && args+=(-e "RAPTOR_FORCE_ODM=${RAPTOR_FORCE_ODM}")
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
+  [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
+  [[ -n "${RAPTOR_THERMAL_NO_AUTOTUNE:-}" ]] && args+=(-e "RAPTOR_THERMAL_NO_AUTOTUNE=${RAPTOR_THERMAL_NO_AUTOTUNE}")
   if [[ -n "$export_dir" ]]; then
     export_dir="$(abs "$export_dir")"
     mkdir -p "$export_dir" 2>/dev/null || morir "no se pudo crear la carpeta de entrega: $export_dir"

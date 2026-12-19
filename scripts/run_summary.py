@@ -60,7 +60,18 @@ def _info_raster(path):
             0, 0, ds.RasterXSize, ds.RasterYSize, buf_xsize=min(512, ds.RasterXSize), buf_ysize=min(512, ds.RasterYSize)
         )
         if arr is not None:
-            con_dato = np.isfinite(arr) & (arr > 0)
+            is_float_single = (
+                ds.RasterCount == 1
+                and band.DataType in (gdal.GDT_Float32, gdal.GDT_Float64)
+                and band.GetColorInterpretation() != gdal.GCI_AlphaBand
+            )
+            if is_float_single:
+                con_dato = np.isfinite(arr)
+                nodata = band.GetNoDataValue()
+                if nodata is not None and np.isfinite(nodata):
+                    con_dato &= arr != arr.dtype.type(nodata)
+            else:
+                con_dato = np.isfinite(arr) & (arr > 0)
             info["cobertura_pct"] = round(100.0 * float(con_dato.sum()) / arr.size, 1)
         return info
     finally:

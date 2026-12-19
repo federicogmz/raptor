@@ -27,8 +27,31 @@ SOURCES = [
     ("thermal", "data/termica_mosaico", ("*_T.JPG",)),
     ("multispectral", "data/multiespectral_mosaico", ("*_MS_G.TIF",)),
 ]
+THERMAL_EXTS = (".jpg", ".jpeg", ".tif", ".tiff")
 OUT = "outputs/flight_path.geojson"
 BOUNDS = "geovisor/tiles/bounds.json"
+
+
+def _collect_thermal_images(folder):
+    """Recolecta todas las imágenes térmicas válidas de `folder` en orden
+    determinista (extensiones .jpg/.jpeg/.tif/.tiff case-insensitive,
+    excluyendo `*_mask.*` y archivos ocultos)."""
+    if not os.path.isdir(folder):
+        return []
+    paths = []
+    for name in sorted(os.listdir(folder)):
+        if name.startswith("."):
+            continue
+        full = os.path.join(folder, name)
+        if not os.path.isfile(full):
+            continue
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in THERMAL_EXTS:
+            continue
+        if stem.lower().endswith("_mask"):
+            continue
+        paths.append(full)
+    return paths
 
 
 def read_gps(paths):
@@ -102,17 +125,20 @@ def main():
     features, total = [], 0
 
     for sensor, folder, patterns in SOURCES:
-        paths = []
-        for pat in patterns:
-            paths.extend(glob.glob(os.path.join(folder, pat)))
-        if sensor == "rgb" and not paths and os.path.isdir(folder):
-            paths = [
-                os.path.join(folder, f)
-                for f in os.listdir(folder)
-                if f.upper().endswith((".JPG", ".JPEG", ".PNG", ".TIF", ".TIFF"))
-                and not f.upper().endswith(("_T.JPG", "_T.JPEG", "_D.JPG", "_D.JPEG"))
-                and "_MS_" not in f.upper()
-            ]
+        if sensor == "thermal":
+            paths = _collect_thermal_images(folder)
+        else:
+            paths = []
+            for pat in patterns:
+                paths.extend(glob.glob(os.path.join(folder, pat)))
+            if sensor == "rgb" and not paths and os.path.isdir(folder):
+                paths = [
+                    os.path.join(folder, f)
+                    for f in os.listdir(folder)
+                    if f.upper().endswith((".JPG", ".JPEG", ".PNG", ".TIF", ".TIFF"))
+                    and not f.upper().endswith(("_T.JPG", "_T.JPEG", "_D.JPG", "_D.JPEG"))
+                    and "_MS_" not in f.upper()
+                ]
         pts = read_gps(sorted(paths))
         if not pts:
             continue

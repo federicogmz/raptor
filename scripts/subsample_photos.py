@@ -39,25 +39,33 @@ USO = "uso: python3 scripts/subsample_photos.py <proyecto_odm> <n>  (n>=2; n=1 o
 MS_BAND_SUFFIXES = ("_MS_G.TIF", "_MS_R.TIF", "_MS_RE.TIF", "_MS_NIR.TIF")
 
 
-def _capture_key(fname):
-    """Clave de agrupación para el submuestreo: el nombre completo, salvo
-    para las 4 bandas multiespectrales, a las que se les saca el sufijo de
-    banda — así las 4 bandas de una misma captura quedan en el mismo grupo.
+def _is_mask_file(fname):
+    """True si `fname` es una máscara auxiliar de ODM (`<stem>_mask.<ext>`)."""
+    stem, ext = os.path.splitext(fname)
+    return bool(ext) and len(stem) > 5 and stem.lower().endswith("_mask")
 
-    Bug real que esto arregla: `files[::n]` sobre la lista plana (los 4
-    archivos de una captura MS quedan alfabéticamente intercalados como
-    ..._G, ..._NIR, ..._R, ..._RE, seguidos de la próxima captura) toma 1 de
-    cada N ARCHIVOS, no 1 de cada N CAPTURAS — el patrón de selección se
-    desfasa entre bandas y termina dejando conteos distintos por banda
-    (visto en una corrida real: banda Red con 151 imágenes, NIR con 151,
-    de 152 esperadas). ODM arma pares de banda por CAPTURA, no por archivo
-    suelto, y con conteos desparejados revienta con "Cannot match bands by
-    filename..." antes de reconstruir nada. Agrupando por captura, 1 de
-    cada N cae siempre sobre las 4 bandas juntas."""
+
+def _capture_key(fname):
+    """Clave de agrupación para el submuestreo: el `<stem>` de captura común,
+    quitando sufijo `_mask.<ext>` (máscaras térmicas/ODM) y sufijos de banda
+    multiespectral (`_MS_G/_R/_RE/_NIR`) — así todas las bandas y máscaras de
+    una misma captura quedan SIEMPRE en el mismo grupo.
+
+    Bugs reales que esto arregla:
+      1. `files[::n]` sobre la lista plana de 4 bandas MS intercaladas
+         alfabéticamente (..._G, ..._NIR, ..._R, ..._RE) desfasa el patrón y
+         deja conteos distintos por banda ("Cannot match bands by filename...").
+      2. En `radiometric_tiff` con máscaras nodata (`<stem>.tif` +
+         `<stem>_mask.png`), tratar la máscara como captura independiente
+         desempareja imagen y máscara o deja `_mask.png` huérfanas en `images/`."""
+    stem, _ext = os.path.splitext(fname)
+    if len(stem) > 5 and stem.lower().endswith("_mask"):
+        stem = stem[:-5]
     for suf in MS_BAND_SUFFIXES:
-        if fname.upper().endswith(suf.upper()):
-            return fname[: -len(suf)]
-    return fname
+        band_stem = os.path.splitext(suf)[0]
+        if stem.upper().endswith(band_stem.upper()):
+            return stem[: -len(band_stem)]
+    return stem
 
 
 def main():
@@ -103,12 +111,13 @@ def main():
     # así cada línea de vuelo queda espaciada uniformemente: se toma 1 de
     # cada N consecutivas en vez de un muestreo aleatorio que dejaría huecos.
     files = sorted(f for f in os.listdir(images) if os.path.isfile(os.path.join(images, f)))
-    if len(files) < n:
-        print(f"  ⚠ solo {len(files)} fotos — menos que el factor {n}, sin submuestreo")
+    photo_files = [f for f in files if not _is_mask_file(f)]
+    if len(photo_files) < n:
+        print(f"  ⚠ solo {len(photo_files)} fotos — menos que el factor {n}, sin submuestreo")
         return 0
     # Agrupar por captura (ver _capture_key): 1 de cada N se aplica a
-    # CAPTURAS, no a archivos sueltos. Para todo lo que no sea multiespectral
-    # (RGB/térmico/banda D: 1 archivo = 1 captura) esto es idéntico a antes.
+    # CAPTURAS, no a archivos sueltos (mantiene juntas las 4 bandas MS y
+    # cada imagen con su `<stem>_mask.<ext>`).
     groups = {}
     for f in files:
         groups.setdefault(_capture_key(f), []).append(f)
@@ -117,14 +126,21 @@ def main():
         print(f"  ⚠ solo {len(capturas)} capturas — menos que el factor {n}, sin submuestreo")
         return 0
     keep = {f for clave in capturas[::n] for f in groups[clave]}
-    moved = 0
+    keep_photos = {f for f in keep if not _is_mask_file(f)}
+    keep_masks = keep - keep_photos
+    moved_photos = 0
+    moved_masks = 0
     for f in files:
         if f not in keep:
             os.replace(os.path.join(images, f), os.path.join(full, f))
-            moved += 1
+            if _is_mask_file(f):
+                moved_masks += 1
+            else:
+                moved_photos += 1
 
     # geo.txt (térmico nativo, multiespectral, banda D): primera columna =
-    # nombre de imagen; se filtra a las que quedaron y el original se guarda.
+    # nombre de imagen; se filtra a las imágenes que quedaron (las máscaras no
+    # figuran en geo.txt) y el original se guarda.
     # El separador puede ser tab O espacio según quién lo haya escrito
     # (odm_staging.py usa tab; algunos preparadores, espacios) — split()
     # corta por cualquier whitespace y cubre los dos.
@@ -138,17 +154,25 @@ def main():
         # matchea un nombre de archivo, así que siempre caía) le borra el SRS
         # a geo.txt — ODM entonces lee la primera fila de datos como si fuera
         # el header y revienta con "Bad SRS supplied: DJI_..." en vez de
-        # reconstruir. Se preserva sin condición; el filtro por `keep` corre
-        # solo sobre las filas de imagen (línea 2 en adelante).
+        # reconstruir. Se preserva sin condición; el filtro por `keep_photos`
+        # corre solo sobre las filas de imagen (línea 2 en adelante).
         header, filas = (lines[:1], lines[1:]) if lines else ([], [])
-        kept_lines = header + [ln for ln in filas if os.path.basename(ln.split()[0].strip()) in keep]
+        kept_lines = header + [
+            ln for ln in filas if ln.split() and os.path.basename(ln.split()[0].strip()) in keep_photos
+        ]
         os.replace(geo, os.path.join(full, "geo.txt"))
         with open(geo, "w", encoding="utf-8") as fh:
             fh.write("\n".join(kept_lines) + ("\n" if kept_lines else ""))
 
     with open(os.path.join(proj, ".subsampled_n"), "w", encoding="utf-8") as fh:
         fh.write(str(n))
-    print(f"  Submuestreo x{n}: {len(keep)} imágenes en images/ ({moved} movidas a images_full/)")
+    if keep_masks or moved_masks:
+        print(
+            f"  Submuestreo x{n}: {len(keep_photos)} imágenes (+{len(keep_masks)} máscaras) en images/ "
+            f"({moved_photos} imágenes +{moved_masks} máscaras movidas a images_full/)"
+        )
+    else:
+        print(f"  Submuestreo x{n}: {len(keep_photos)} imágenes en images/ ({moved_photos} movidas a images_full/)")
     return 0
 
 

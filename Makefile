@@ -115,8 +115,6 @@ clean-dsm:
 # ── 4. Conversión radiométrica + preparación térmica nativa ─────────
 sdk-convert:
 	@python3 scripts/progress.py stage-header "Conversión R-JPEG → °C (DJI SDK)" 1 1
-	@if [ ! -f "dji_thermal_sdk/utility/bin/linux/release_x64/dji_irp" ]; then \
-		echo "❌ DJI Thermal SDK no encontrado."; exit 1; fi
 	@mkdir -p $(TIFF_DIR)
 	$(call run_quiet,python3 scripts/convert_thermal_tiff.py $(DATA_THERMAL) $(TIFF_DIR),sdk-convert)
 	@python3 scripts/progress.py done "Conversión radiométrica completada"
