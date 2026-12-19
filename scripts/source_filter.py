@@ -16,9 +16,32 @@ podan subcarpetas internas debajo de cada fuente real. Con
 import os
 import sys
 
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _cand in (_REPO_DIR, "/app"):
+    if os.path.isdir(os.path.join(_cand, "core")) and _cand not in sys.path:
+        sys.path.insert(0, _cand)
+        break
+
+try:
+    from core.thermal_sensors import detect_thermal_backend, is_thermal_image, non_dirp_enabled
+except ImportError:  # pragma: no cover - fallback si source_filter.py se copia aislado fuera del repo
+
+    def non_dirp_enabled():
+        return False
+
+    def is_thermal_image(path):
+        return os.path.basename(str(path)).upper().endswith(("_T.JPG", "_T.JPEG"))
+
+    def detect_thermal_backend(paths, **_kwargs):
+        if not list(paths):
+            raise ValueError("No se encontraron imágenes térmicas.")
+        return "dji_dirp"
+
+
 EXCLUDED_EXACT = {"videos", "video", "calib", "360", "rgb_360"}
 RGB_PREFERRED_SUFFIXES = ("_V.JPG", "_W.JPG")
 RGB_FALLBACK_SUFFIXES = (".JPG", ".JPEG", ".PNG", ".TIF", ".TIFF")
+THERMAL_PREFERRED_SUFFIXES = ("_T.JPG", "_T.JPEG")
 MS_BAND_SUFFIXES = ("_MS_G.TIF", "_MS_R.TIF", "_MS_RE.TIF", "_MS_NIR.TIF")
 
 
@@ -81,15 +104,26 @@ def find_sensor_files(src_root, mode):
         pref = [p for p in all_files if os.path.basename(p).upper().endswith(RGB_PREFERRED_SUFFIXES)]
         if pref:
             return pref
-        return [
-            p
-            for p in all_files
-            if os.path.basename(p).upper().endswith(RGB_FALLBACK_SUFFIXES)
-            and not os.path.basename(p).upper().rsplit(".", 1)[0].endswith(("_T", "_D"))
-            and "_MS_" not in os.path.basename(p).upper()
-        ]
+        check_thermal = non_dirp_enabled()
+        rgb_files = []
+        for p in all_files:
+            bname_u = os.path.basename(p).upper()
+            if not bname_u.endswith(RGB_FALLBACK_SUFFIXES):
+                continue
+            stem_u = bname_u.rsplit(".", 1)[0]
+            if stem_u.endswith(("_T", "_D", "_MASK")):
+                continue
+            if "_MS_" in bname_u:
+                continue
+            if check_thermal and is_thermal_image(p):
+                continue
+            rgb_files.append(p)
+        return rgb_files
     if mode == "thermal":
-        return [p for p in all_files if os.path.basename(p).upper().endswith("_T.JPG")]
+        pref = [p for p in all_files if os.path.basename(p).upper().endswith(THERMAL_PREFERRED_SUFFIXES)]
+        if pref:
+            return pref
+        return [p for p in all_files if is_thermal_image(p)]
     if mode == "ms":
         return [p for p in all_files if os.path.basename(p).upper().endswith(MS_BAND_SUFFIXES)]
     if mode == "ms_nir":
@@ -103,9 +137,24 @@ def find_sensor_files(src_root, mode):
 
 def main():
     if len(sys.argv) < 3:
-        print("uso: python3 scripts/source_filter.py <src_root> <rgb|thermal|ms|ms_nir|dband|mrk>", file=sys.stderr)
+        print(
+            "uso: python3 scripts/source_filter.py <src_root> <rgb|thermal|thermal-backend|ms|ms_nir|dband|mrk>",
+            file=sys.stderr,
+        )
         return 1
-    for path in find_sensor_files(sys.argv[1], sys.argv[2]):
+    src_root, mode = sys.argv[1], sys.argv[2]
+    if mode == "thermal-backend":
+        thermal_files = find_sensor_files(src_root, "thermal")
+        if not thermal_files:
+            print(f"No se encontraron imágenes térmicas en {src_root}", file=sys.stderr)
+            return 1
+        try:
+            print(detect_thermal_backend(thermal_files))
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    for path in find_sensor_files(src_root, mode):
         print(path)
     return 0
 

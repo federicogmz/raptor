@@ -135,29 +135,61 @@ resumen_al_salir() {
 }
 trap resumen_al_salir EXIT
 
+_ENTRYPOINT_CMD="${1:-run}"
+_ND_INIT="${RAPTOR_THERMAL_NON_DIRP:-1}"
+_ND_INIT="${_ND_INIT//[[:space:]]/}"; _ND_INIT="${_ND_INIT,,}"
+
 if [[ "$MODE" == "2.5d" || "$MODE" == "zenith" ]]; then
   MODE="2.5d"
 elif [[ "$MODE" == "3d" ]]; then
-  # Modo 3D ODM: autodetección de sensores
-  RUN_RGB=0
-  RUN_THERMAL=0
-  if compgen -G "${SOURCE_DIR}/*_T.JPG" >/dev/null 2>&1 || compgen -G "${SOURCE_DIR}/*_T.jpg" >/dev/null 2>&1; then
-    RUN_THERMAL=1
-  fi
-  for f in "${SOURCE_DIR}"/*.jpg "${SOURCE_DIR}"/*.JPG; do
-    if [[ -f "$f" && "$f" != *"_T.jpg"* && "$f" != *"_T.JPG"* ]]; then
-      RUN_RGB=1
-      break
+  # Modo 3D ODM: autodetección de sensores acotada únicamente a comandos que
+  # procesan o estiman imágenes (run y quality-estimate), NUNCA en
+  # serve/webapp/shell/etc.
+  if [[ "$_ENTRYPOINT_CMD" == "run" || "$_ENTRYPOINT_CMD" == "quality-estimate" ]]; then
+    _SF_DET="scripts/source_filter.py"
+    [[ -f "$_SF_DET" ]] || _SF_DET="$(dirname "$0")/../scripts/source_filter.py"
+    if [[ "$_ND_INIT" != "0" && "$_ND_INIT" != "false" && "$_ND_INIT" != "no" && "$_ND_INIT" != "off" && -f "$_SF_DET" ]]; then
+      if ! _SF_DET_RGB=$(python3 "$_SF_DET" "$SOURCE_DIR" rgb); then
+        echo "❌ ERROR: falló scripts/source_filter.py detectando imágenes RGB en '${SOURCE_DIR}'." >&2
+        exit 1
+      fi
+      if ! _SF_DET_TH=$(python3 "$_SF_DET" "$SOURCE_DIR" thermal); then
+        echo "❌ ERROR: falló scripts/source_filter.py detectando imágenes térmicas en '${SOURCE_DIR}'." >&2
+        exit 1
+      fi
+      _N_RGB_DET=$(printf '%s\n' "$_SF_DET_RGB" | grep -c . || true)
+      _N_TH_DET=$(printf '%s\n' "$_SF_DET_TH" | grep -c . || true)
+      if [[ "$_N_RGB_DET" -gt 0 && "$_N_TH_DET" -gt 0 ]]; then
+        MODE="rgb+thermal"
+      elif [[ "$_N_RGB_DET" -gt 0 ]]; then
+        MODE="rgb"
+      elif [[ "$_N_TH_DET" -gt 0 ]]; then
+        MODE="thermal"
+      else
+        MODE="none"
+      fi
+    else
+      RUN_RGB=0
+      RUN_THERMAL=0
+      if compgen -G "${SOURCE_DIR}/*_T.JPG" >/dev/null 2>&1 || compgen -G "${SOURCE_DIR}/*_T.jpg" >/dev/null 2>&1; then
+        RUN_THERMAL=1
+      fi
+      for f in "${SOURCE_DIR}"/*.jpg "${SOURCE_DIR}"/*.JPG; do
+        if [[ -f "$f" && "$f" != *"_T.jpg"* && "$f" != *"_T.JPG"* ]]; then
+          RUN_RGB=1
+          break
+        fi
+      done
+      if [[ "$RUN_RGB" -eq 1 && "$RUN_THERMAL" -eq 1 ]]; then
+        MODE="rgb+thermal"
+      elif [[ "$RUN_RGB" -eq 1 ]]; then
+        MODE="rgb"
+      elif [[ "$RUN_THERMAL" -eq 1 ]]; then
+        MODE="thermal"
+      else
+        MODE="none"
+      fi
     fi
-  done
-  if [[ "$RUN_RGB" -eq 1 && "$RUN_THERMAL" -eq 1 ]]; then
-    MODE="rgb+thermal"
-  elif [[ "$RUN_RGB" -eq 1 ]]; then
-    MODE="rgb"
-  elif [[ "$RUN_THERMAL" -eq 1 ]]; then
-    MODE="thermal"
-  else
-    MODE="none"
   fi
 elif [[ "$MODE" != "rgb" && "$MODE" != "rgb+thermal" && "$MODE" != "thermal" && "$MODE" != "thermal-convert" && "$MODE" != "none" ]]; then
   echo "❌ ERROR: MODE debe ser '2.5d' o '3d' (recibido: $MODE)"; exit 1
@@ -185,7 +217,8 @@ RUN_RGB=1
 # térmicas.
 RUN_THERMAL=0
 [[ "$MODE" == "rgb+thermal" || "$MODE" == "thermal" ]] && RUN_THERMAL=1
-if [[ "$RUN_RGB" -eq 0 && "$RUN_THERMAL" -eq 0 && "$RUN_MULTISPECTRAL" -eq 0 && "$MODE" != "thermal-convert" ]]; then
+if [[ ( "$_ENTRYPOINT_CMD" == "run" || "$_ENTRYPOINT_CMD" == "quality-estimate" ) \
+      && "$RUN_RGB" -eq 0 && "$RUN_THERMAL" -eq 0 && "$RUN_MULTISPECTRAL" -eq 0 && "$MODE" != "thermal-convert" ]]; then
   echo "❌ ERROR: MODE=none (sin vuelo RGB/térmico) requiere un vuelo multiespectral"
   echo "   en MS_SOURCE_DIR ('$MS_SOURCE_DIR'), pero ese directorio no existe."
   exit 1
@@ -227,11 +260,13 @@ case "${1:-run}" in
     SF_SCRIPT="scripts/source_filter.py"
     [[ -f "$SF_SCRIPT" ]] || SF_SCRIPT="$(dirname "$0")/../scripts/source_filter.py"
     if [[ -d "$SOURCE_DIR" ]]; then
-      if [[ -f "$SF_SCRIPT" ]] && SF_RGB=$(python3 "$SF_SCRIPT" "$SOURCE_DIR" rgb 2>/dev/null); then
-        N_RGB=$(printf '%s\n' "$SF_RGB" | grep -c . || true)
-      else
-        N_RGB=$(find -L "$SOURCE_DIR" -type f \( -iname "*_V.JPG" -o -iname "*_W.JPG" \) 2>/dev/null | grep -c . || true)
-        [[ "$N_RGB" -eq 0 ]] && N_RGB=$(find -L "$SOURCE_DIR" -type f \( -iname "*.JPG" -o -iname "*.JPEG" \) ! -iname "*_T.*" ! -iname "*_D.*" ! -iname "*_MS_*" 2>/dev/null | grep -c . || true)
+      if [[ "$MODE" != "thermal" && "$RUN_RGB" -ne 0 ]]; then
+        if [[ -f "$SF_SCRIPT" ]] && SF_RGB=$(python3 "$SF_SCRIPT" "$SOURCE_DIR" rgb 2>/dev/null); then
+          N_RGB=$(printf '%s\n' "$SF_RGB" | grep -c . || true)
+        else
+          N_RGB=$(find -L "$SOURCE_DIR" -type f \( -iname "*_V.JPG" -o -iname "*_W.JPG" \) 2>/dev/null | grep -c . || true)
+          [[ "$N_RGB" -eq 0 ]] && N_RGB=$(find -L "$SOURCE_DIR" -type f \( -iname "*.JPG" -o -iname "*.JPEG" \) ! -iname "*_T.*" ! -iname "*_D.*" ! -iname "*_MS_*" 2>/dev/null | grep -c . || true)
+        fi
       fi
       if [[ -f "$SF_SCRIPT" ]] && SF_TH=$(python3 "$SF_SCRIPT" "$SOURCE_DIR" thermal 2>/dev/null); then
         N_TH=$(printf '%s\n' "$SF_TH" | grep -c . || true)
@@ -362,33 +397,45 @@ if [[ "$ORG_FAILED" -eq 1 ]]; then
   exit 1
 fi
 
+_count_termica_mosaico() {
+  [[ -d data/termica_mosaico ]] || { echo 0; return 0; }
+  find -L data/termica_mosaico -maxdepth 1 -type f \
+    \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.tif" -o -iname "*.tiff" \) \
+    ! -iname "*_mask.*" 2>/dev/null | wc -l | tr -d '[:space:]'
+}
+
 if [[ "$MODE" == "thermal-convert" ]]; then
-  TH_COUNT=$(ls data/termica_mosaico/*_T.JPG 2>/dev/null | wc -l || true)
+  TH_COUNT=$(_count_termica_mosaico)
   if [[ "$TH_COUNT" -eq 0 ]]; then
-    echo "❌ ERROR: MODE=thermal-convert pero no hay imágenes térmicas (*_T.JPG) en ${SOURCE_DIR}."
+    echo "❌ ERROR: MODE=thermal-convert pero no hay imágenes térmicas (.jpg/.jpeg/.tif/.tiff) en ${SOURCE_DIR}."
     exit 1
   fi
   echo "   Térmico: ${TH_COUNT} imágenes (modo conversión directa)"
 elif [[ "$RUN_RGB" -eq 1 || "$RUN_THERMAL" -eq 1 ]]; then
-  # RGB siempre se exige acá aunque MODE=thermal no lo reconstruya: es la
-  # misma carpeta del vuelo M3T/H20T, y su ausencia señala "carpeta
-  # equivocada" tanto como en cualquier otro modo (mismo criterio que
-  # webapp/main.py::_validate() y el chequeo del lado del navegador).
-  RGB_COUNT=$(ls data/rgb_mosaico/*_V.JPG data/rgb_mosaico/*_W.JPG 2>/dev/null | wc -l || true)
-  if [[ "$RGB_COUNT" -eq 0 ]]; then
-    RGB_COUNT=$(find data/rgb_mosaico -maxdepth 1 -type f \( -iname "*.JPG" -o -iname "*.JPEG" -o -iname "*.PNG" -o -iname "*.TIF" -o -iname "*.TIFF" \) 2>/dev/null | wc -l || true)
+  RGB_COUNT=$(ls data/rgb_mosaico/*_V.JPG data/rgb_mosaico/*_W.JPG 2>/dev/null | wc -l | tr -d '[:space:]' || true)
+  if [[ "${RGB_COUNT:-0}" -eq 0 && -d data/rgb_mosaico ]]; then
+    RGB_COUNT=$(find -L data/rgb_mosaico -maxdepth 1 -type f \( -iname "*.JPG" -o -iname "*.JPEG" -o -iname "*.PNG" -o -iname "*.TIF" -o -iname "*.TIFF" \) 2>/dev/null | wc -l | tr -d '[:space:]' || true)
   fi
-  [[ "$RGB_COUNT" -eq 0 ]] && { echo "❌ ERROR: No hay imágenes RGB en ${SOURCE_DIR}"; exit 1; }
-  echo "   RGB: ${RGB_COUNT} imágenes"
+  RGB_COUNT="${RGB_COUNT:-0}"
+  if [[ "$RUN_RGB" -eq 1 ]]; then
+    [[ "$RGB_COUNT" -eq 0 ]] && { echo "❌ ERROR: No hay imágenes RGB en ${SOURCE_DIR}"; exit 1; }
+    echo "   RGB: ${RGB_COUNT} imágenes"
+  fi
 
   if [[ "$RUN_THERMAL" -eq 1 ]]; then
-    TH_COUNT=$(ls data/termica_mosaico/*_T.JPG 2>/dev/null | wc -l || true)
+    TH_COUNT=$(_count_termica_mosaico)
     if [[ "$TH_COUNT" -eq 0 ]]; then
-      echo "❌ ERROR: MODE=${MODE} pero no hay imágenes térmicas (*_T.JPG) en ${SOURCE_DIR}."
+      echo "❌ ERROR: MODE=${MODE} pero no hay imágenes térmicas (.jpg/.jpeg/.tif/.tiff) en ${SOURCE_DIR}."
       echo "   Agregá las fotos térmicas del vuelo, o corré con MODE=rgb para procesar solo RGB."
       exit 1
     fi
-    echo "   Térmico: ${TH_COUNT} imágenes"
+    if [[ "$RUN_RGB" -eq 0 && "$RGB_COUNT" -eq 0 ]]; then
+      echo "   Modo solo térmico (thermal-only): ${TH_COUNT} imágenes térmicas, 0 RGB"
+    elif [[ "$RUN_RGB" -eq 0 ]]; then
+      echo "   Modo solo térmico (thermal-only): ${TH_COUNT} imágenes térmicas (${RGB_COUNT} RGB no reconstruidas)"
+    else
+      echo "   Térmico: ${TH_COUNT} imágenes"
+    fi
   fi
 fi
 
@@ -542,7 +589,9 @@ fi
 # SUB_SAMPLE>1 (modo urgencia) se usa el conteo reducido y se avisa —
 # multiespectral queda FUERA de esa reducción (no se submuestrea, ver el
 # comentario grande junto a `python3 scripts/subsample_photos.py` más abajo).
-_N_RGB_EST=${RGB_COUNT:-0}; _N_TH_EST=${TH_COUNT:-0}; _N_MS_EST=$(( ${MS_COUNT:-0} * 4 ))
+_N_RGB_EST=${RGB_COUNT:-0}
+[[ "$MODE" == "thermal" || "$RUN_RGB" -eq 0 ]] && _N_RGB_EST=0
+_N_TH_EST=${TH_COUNT:-0}; _N_MS_EST=$(( ${MS_COUNT:-0} * 4 ))
 if [[ "$SUB_SAMPLE" -gt 1 ]]; then
   _N_RGB_EST=$((_N_RGB_EST / SUB_SAMPLE)); _N_TH_EST=$((_N_TH_EST / SUB_SAMPLE))
 fi
@@ -718,7 +767,7 @@ for k, cfg in seed.items():
     if not isinstance(m, dict):
         print(f"⚠  ADVERTENCIA: OpenSfM no aplicó la semilla para {osfm_key} (claves: {list(models.keys())})")
         continue
-    fx_seed = float(cfg.get("focal_x", 0.0))
+    fx_seed = float(cfg.get("focal_x", cfg.get("focal", 0.0)))
     fx_osfm = float(m.get("focal_x", m.get("focal", 0.0)))
     suf = ""
     rc = recon_cams.get(osfm_key)
@@ -1063,7 +1112,38 @@ _odm_proyecto() {
 _odm_prep() {
   case "$1" in
     rgb)           make prepare-rgb ;;
-    thermal)       make sdk-convert && ( make triage-thermal-level0 || true ) && make denoise-thermal && make prepare-thermal-native ;;
+    thermal)
+      local _nd_prep="${RAPTOR_THERMAL_NON_DIRP:-1}"
+      _nd_prep="${_nd_prep//[[:space:]]/}"; _nd_prep="${_nd_prep,,}"
+      local _th_backend="${THERMAL_BACKEND:-}"
+      _th_backend="${_th_backend//[[:space:]]/}"; _th_backend="${_th_backend,,}"
+      if [[ "$_nd_prep" == "0" || "$_nd_prep" == "false" || "$_nd_prep" == "no" || "$_nd_prep" == "off" ]]; then
+        if [[ -z "$_th_backend" || "$_th_backend" == "auto" ]]; then
+          _th_backend="dji_dirp"
+        fi
+      elif [[ -z "$_th_backend" || "$_th_backend" == "auto" ]]; then
+        if [[ -f scripts/source_filter.py ]]; then
+          if ! _th_backend="$(python3 scripts/source_filter.py data/termica_mosaico thermal-backend)"; then
+            echo "❌ ERROR: falló la detección del backend térmico en data/termica_mosaico." >&2
+            return 1
+          fi
+          _th_backend="${_th_backend//[[:space:]]/}"; _th_backend="${_th_backend,,}"
+        else
+          _th_backend="dji_dirp"
+        fi
+      fi
+      case "$_th_backend" in
+        dji_dirp)
+          make sdk-convert && ( make triage-thermal-level0 || true ) && make denoise-thermal && make prepare-thermal-native ;;
+        flir_rjpeg_native)
+          THERMAL_BACKEND=flir_rjpeg_native make prepare-thermal-native ;;
+        radiometric_tiff)
+          THERMAL_BACKEND=radiometric_tiff make prepare-thermal-native ;;
+        *)
+          echo "❌ ERROR: THERMAL_BACKEND inválido o desconocido: '${_th_backend}' (válidos: dji_dirp, flir_rjpeg_native, radiometric_tiff)" >&2
+          return 1 ;;
+      esac
+      ;;
     multispectral) MAX_CONCURRENCY=$PREP_SPLIT make prepare-multispectral ;;
     dband)         MAX_CONCURRENCY=$PREP_SPLIT make prepare-dband ;;
   esac
@@ -1072,8 +1152,15 @@ _odm_prep() {
 # usan: ninguno contiene espacios (son banderas y números), y así se
 # pueden devolver desde una función sin arrastrar arrays anidados, que
 # bash no tiene.
+# INVARIANTE DE ORDEN: _odm_args SIEMPRE se evalúa DESPUÉS de _odm_prep
+# (ver el bucle de despacho por sensor más abajo), de modo que
+# processing/thermal_native_odm/.raptor_thermal_meta.json ya exista desde la
+# primera corrida y _firma_proyecto_odm no diverja entre corrida 1 y 2.
 _odm_args() {
   local EXTREME=""
+  local FEAT_QUALITY="$FEAT_QUALITY"
+  local ODM_RES_CM="$ODM_RES_CM"
+  local MATCHER_NEIGHBORS="$MATCHER_NEIGHBORS"
   if [[ "${PRESET_NOMBRE:-}" == "vistazo" || "${PRESET_NOMBRE:-}" == "tactico" ]]; then
     EXTREME="--mesh-size 20000 --mesh-octree-depth 7"
   fi
@@ -1096,16 +1183,56 @@ _odm_args() {
       # --radiometric-calibration camera: dispara la conversión Kelvin×100→°C
       # nativa de ODM para DJI H20T (opendm/thermal.py) sobre los TIFF que
       # prepare_thermal_native_odm.py ya re-encodeó + etiquetó (Make=DJI,
-      # Model=ZH20T, XMP Camera:BandName=LWIR). Sin --skip-orthophoto: acá es
-      # donde ODM renderiza la malla 3D con la textura calibrada — el
-      # ortomosaico térmico REAL sale de esta etapa, no de un script propio.
-      # El sensor es de 640x512, así que su GSD es ~10x más grueso que el del
-      # RGB: pedir 1 cm no lo mejora (ODM recorta al GSD real igual) pero
-      # evita fijar un número que quede corto en un vuelo más bajo.
-      # --fast-orthophoto (solo vistazo/rápido, ver FAST_ORTHOPHOTO_THERMAL):
-      # salta DensifyPointCloud — en vistazo+escarpado real esa etapa sola se
-      # llevó ~3.3 h de las 6.2 h del térmico, para una nube densa que
-      # ningún producto usa. El render nativo (malla+textura) se mantiene.
+      # Model=ZH20T, XMP Camera:BandName=LWIR), o ecuación de Planck nativa
+      # sobre R-JPEG FLIR con BandName=LWIR.
+      local _th_meta="processing/thermal_native_odm/.raptor_thermal_meta.json"
+      local _no_auto="${RAPTOR_THERMAL_NO_AUTOTUNE:-0}"
+      _no_auto="${_no_auto//[[:space:]]/}"; _no_auto="${_no_auto,,}"
+      local _nd_arg="${RAPTOR_THERMAL_NON_DIRP:-1}"
+      _nd_arg="${_nd_arg//[[:space:]]/}"; _nd_arg="${_nd_arg,,}"
+      local _user_res="${THERMAL_ORTHO_RES_CM:-}"
+      _user_res="${_user_res//[[:space:]]/}"
+      if [[ -f "$_th_meta" \
+            && "$_no_auto" != "1" && "$_no_auto" != "true" && "$_no_auto" != "yes" && "$_no_auto" != "on" \
+            && "$_nd_arg" != "0" && "$_nd_arg" != "false" && "$_nd_arg" != "no" && "$_nd_arg" != "off" ]]; then
+        local _ovr_out=""
+        if _ovr_out="$(python3 -c '
+import json, math, re, sys
+meta_path, fq, res_s, mn_s = sys.argv[1:5]
+try:
+    d = json.load(open(meta_path, encoding="utf-8"))
+except Exception:
+    d = {}
+if isinstance(d, dict) and d.get("backend") and d.get("backend") != "dji_dirp":
+    ovr = d.get("recommended_odm_overrides") or {}
+    if isinstance(ovr, dict):
+        cand_fq = str(ovr.get("feature_quality") or "").strip().lower()
+        if cand_fq in ("lowest", "low", "medium", "high", "ultra"):
+            fq = cand_fq
+        try:
+            cand_mn = max(int(mn_s), int(ovr["matcher_neighbors"]))
+            mn_s = str(cand_mn)
+        except Exception:
+            pass
+        try:
+            raw_res = str(ovr["orthophoto_resolution_cm"]).strip()
+            cand_res = float(raw_res)
+            if math.isfinite(cand_res) and cand_res > float(res_s) and re.fullmatch(r"\d+(?:\.\d+)?", raw_res):
+                res_s = raw_res
+        except Exception:
+            pass
+print(f"{fq}\n{res_s}\n{mn_s}")
+' "$_th_meta" "$FEAT_QUALITY" "$ODM_RES_CM" "$MATCHER_NEIGHBORS" 2>/dev/null)" && [[ -n "$_ovr_out" ]]; then
+          {
+            read -r FEAT_QUALITY
+            read -r ODM_RES_CM
+            read -r MATCHER_NEIGHBORS
+          } <<< "$_ovr_out"
+        fi
+      fi
+      if [[ -n "$_user_res" && "$_user_res" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ && "$_user_res" =~ [1-9] ]]; then
+        ODM_RES_CM="$_user_res"
+      fi
       echo "--feature-quality $FEAT_QUALITY --radiometric-calibration camera"\
            "--orthophoto-resolution $ODM_RES_CM --crop 0"\
            "--min-num-features $MIN_FEATURES --matcher-neighbors $MATCHER_NEIGHBORS"\
@@ -1676,6 +1803,18 @@ if [[ "$_ANY_SENSOR_OK" -eq 0 && ${#ODM_ORDEN[@]} -gt 0 ]]; then
   exit 1
 fi
 
+# Refresh final de flight_quality.json tras la barrera global de _wait_sensor:
+# en rgb+thermal el térmico suele terminar mucho antes que RGB y el pase
+# temprano del análisis cruzado corrió mientras odm_rgb aún estaba en vuelo
+# (sin reconstruction.json ni dsm.tif/rgb_orthomosaic.tif definitivos).
+if [[ ( "${DO_THERMAL:-0}" -eq 1 && "${RUN_RGB:-0}" -eq 1 && "${_SENSOR_OK[rgb]:-0}" -eq 1 ) \
+   || ( "${DO_THERMAL:-0}" -eq 1 && "${DO_MS:-0}" -eq 1 && "${_SENSOR_OK[multispectral]:-0}" -eq 1 ) ]]; then
+  if ! make flight-quality; then
+    echo "❌ ERROR: falló calidad de vuelo."
+    PIPELINE_HAD_FAILURE=1
+  fi
+fi
+
 # Cobertura vs. área volada (outputs/coverage.json): advierte si la
 # reconstrucción dejó el mosaico recortado muy por debajo del área real
 # volada — el síntoma del bug de planar en terreno con relieve (terminaba
@@ -1782,13 +1921,15 @@ ls -lh outputs/*.tif outputs/indices/*.tif 2>/dev/null | awk '{printf "  %-28s %
 echo "Nubes de puntos en outputs/ (COPC):"
 ls -lh outputs/*.copc.laz 2>/dev/null | awk '{printf "  %-28s %s\n", $NF, $5}' || echo "  (ninguna)"
 echo "Tiles (geovisor/tiles/):"
-TILE_LAYERS="hillshade"
+TILE_LAYERS=""
+[[ -f "outputs/dsm.tif" || -d "geovisor/tiles/hillshade" ]] && TILE_LAYERS="hillshade"
 [[ "$RUN_RGB" -eq 1 ]] && TILE_LAYERS="rgb $TILE_LAYERS"
 [[ "$RUN_THERMAL" -eq 1 ]] && TILE_LAYERS="$TILE_LAYERS thermal"
 [[ "$RUN_MULTISPECTRAL" -eq 1 ]] && TILE_LAYERS="$TILE_LAYERS ndvi gndvi ndre"
 [[ "$DO_DBAND" -eq 1 ]] && TILE_LAYERS="$TILE_LAYERS dband"
 for l in $TILE_LAYERS; do
-  n=$(find "geovisor/tiles/$l" -name '*.png' 2>/dev/null | wc -l)
+  [[ -d "geovisor/tiles/$l" ]] || continue
+  n=$(find "geovisor/tiles/$l" -name '*.png' 2>/dev/null | wc -l || true)
   echo "  $l: ${n} tiles"
 done
 echo "Logs de esta corrida: outputs/logs/ (VERBOSE=1 para ver todo en vivo la próxima)"

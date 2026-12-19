@@ -10,10 +10,15 @@ preparación lo restaura solo.
 
 import os
 import subprocess
+import sys
 
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "scripts", "subsample_photos.py")
+if os.path.join(REPO, "scripts") not in sys.path:
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+
+from subsample_photos import _capture_key  # noqa: E402
 
 
 def _correr(proj, n, cwd=None):
@@ -188,3 +193,78 @@ class TestSubsampleMultiespectral:
         r = _correr(proj, 5)
         assert r.returncode == 0
         assert len(list((proj / "images").iterdir())) == 8
+
+
+def _proyecto_termico_con_mascaras(tmp_path, n_capturas=6, mask_ext="_mask.png"):
+    """Proyecto ODM térmico con n_capturas TIFF + sus máscaras `<stem>_mask.png` y geo.txt."""
+    proj = tmp_path / f"proyecto_th_{n_capturas}_{mask_ext.strip('.')}"
+    images = proj / "images"
+    images.mkdir(parents=True)
+    for i in range(n_capturas):
+        (images / f"IMG_{i:04d}.tif").write_bytes(b"tiff")
+        (images / f"IMG_{i:04d}{mask_ext}").write_bytes(b"mask")
+    with open(proj / "geo.txt", "w", encoding="utf-8") as f:
+        f.write("EPSG:4326\n")
+        for i in range(n_capturas):
+            f.write(f"IMG_{i:04d}.tif\t-75.500\t6.250\t1750.0\t0.0\t-90.0\t0.0\n")
+    return proj
+
+
+class TestSubsampleThermalMasks:
+    def test_capture_key_empareja_imagen_y_mascara_case_insensitive(self):
+        assert _capture_key("IMG_0001.tif") == "IMG_0001"
+        assert _capture_key("IMG_0001_mask.png") == "IMG_0001"
+        assert _capture_key("IMG_0001_MASK.PNG") == "IMG_0001"
+        assert _capture_key("IMG_0001_Mask.Png") == "IMG_0001"
+        assert _capture_key("DJI_0001_MS_NIR.TIF") == "DJI_0001"
+
+    def test_6_tif_y_6_mascaras_con_factor_2(self, tmp_path):
+        proj = _proyecto_termico_con_mascaras(tmp_path, n_capturas=6)
+        r = _correr(proj, 2)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+        quedan = sorted(p.name for p in (proj / "images").iterdir())
+        esperados_idx = (0, 2, 4)
+        assert quedan == sorted(
+            [f"IMG_{i:04d}.tif" for i in esperados_idx] + [f"IMG_{i:04d}_mask.png" for i in esperados_idx]
+        )
+        # Cero máscaras huérfanas y cero imágenes sin su máscara
+        stems_tif = {p.stem for p in (proj / "images").iterdir() if p.suffix == ".tif"}
+        stems_mask = {p.name[: -len("_mask.png")] for p in (proj / "images").iterdir() if p.name.endswith("_mask.png")}
+        assert stems_tif == stems_mask == {"IMG_0000", "IMG_0002", "IMG_0004"}
+
+        movidos = sorted(p.name for p in (proj / "images_full").iterdir() if p.name != "geo.txt")
+        descartados_idx = (1, 3, 5)
+        assert movidos == sorted(
+            [f"IMG_{i:04d}.tif" for i in descartados_idx] + [f"IMG_{i:04d}_mask.png" for i in descartados_idx]
+        )
+
+        geo_lines = (proj / "geo.txt").read_text(encoding="utf-8").splitlines()
+        assert geo_lines[0] == "EPSG:4326"
+        assert [ln.split()[0] for ln in geo_lines[1:]] == [f"IMG_{i:04d}.tif" for i in esperados_idx]
+        assert "3 imágenes (+3 máscaras)" in r.stdout
+
+    def test_6_tif_y_6_mascaras_con_factor_3_y_sufijo_mayusculas(self, tmp_path):
+        proj = _proyecto_termico_con_mascaras(tmp_path, n_capturas=6, mask_ext="_MASK.PNG")
+        r = _correr(proj, 3)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+        quedan = sorted(p.name for p in (proj / "images").iterdir())
+        esperados_idx = (0, 3)
+        assert quedan == sorted(
+            [f"IMG_{i:04d}.tif" for i in esperados_idx] + [f"IMG_{i:04d}_MASK.PNG" for i in esperados_idx]
+        )
+        stems_tif = {p.stem for p in (proj / "images").iterdir() if p.suffix == ".tif"}
+        stems_mask = {p.name[: -len("_MASK.PNG")] for p in (proj / "images").iterdir() if p.name.endswith("_MASK.PNG")}
+        assert stems_tif == stems_mask == {"IMG_0000", "IMG_0003"}
+
+        movidos = sorted(p.name for p in (proj / "images_full").iterdir() if p.name != "geo.txt")
+        descartados_idx = (1, 2, 4, 5)
+        assert movidos == sorted(
+            [f"IMG_{i:04d}.tif" for i in descartados_idx] + [f"IMG_{i:04d}_MASK.PNG" for i in descartados_idx]
+        )
+
+        geo_lines = (proj / "geo.txt").read_text(encoding="utf-8").splitlines()
+        assert geo_lines[0] == "EPSG:4326"
+        assert [ln.split()[0] for ln in geo_lines[1:]] == [f"IMG_{i:04d}.tif" for i in esperados_idx]
+        assert "2 imágenes (+2 máscaras)" in r.stdout

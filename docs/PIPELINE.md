@@ -265,8 +265,25 @@ sensors, the check doesn't block even if CUDA is missing.
   entered the SfM reconstruction (EACH project's `reconstruction.json`)
   and keep ODM's own alpha intersected with the convex hull of those
   footprints (`_footprint_hull_mask`): a single photo covering a point is
-  enough to keep it. Native thermal also does a point despike and trims
-  physically implausible extremes.
+  enough to keep it. Native thermal (`trim_thermal_native`) adds three
+  domain guards: (1) cluster-aware relative despike + `3×3` ring impulse
+  detector that removes cold anomalies (`med_9x9 - T > 10 °C`), isolated
+  1–2 px warm spikes (`< 3` px in `3×3` with `T - med_9x9 > 5 °C` and
+  `T <= 150 °C`), and any single-pixel impulse exceeding all 8 immediate
+  neighbors by `> 10 °C` while preserving multi-pixel hot anomalies,
+  (2) `RAPTOR_TRIM_THERMAL_HULL=auto|on|off` (default `auto`), where `auto`
+  skips single-plane hull projection on steep relief (`p95 - p5 > max(80 m,
+  0.75 * AGL)`) or when the hull would discard `> RAPTOR_THNAT_MAX_TRIM_FRAC`
+  (`0.35`) of valid pixels, `on` forces pure hull clipping without relief/
+  max-trim guards or border hotspot rescue, and `off` skips spatial hull
+  clipping, and (3) in `auto` mode, hull-border hotspot rescue (`2 px`
+  dilation capped to a `12 px` border band) for relative hot clusters
+  (`T >= RAPTOR_THNAT_HOTSPOT_PROTECT_C` in `[20, 150] °C` and
+  `T - med_9x9 > 10 °C`, `>= 3 px`) that intersect the hull mask. (Note:
+  standalone `thermal-only` monocular SfM is validated from `336×256`
+  sensors upward; `160×120` LWIR bands such as an isolated MicaSense Altum
+  band 6 lack sufficient keypoints without the accompanying multispectral
+  bands 1–5.)
 - **Cloud-optimized export of THAT sensor** (`export_cog.py`,
   `export_copc.py`, called with explicit arguments): as soon as one
   sensor's post-processing finishes, its products already come out as

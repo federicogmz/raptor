@@ -47,6 +47,23 @@ from scipy import ndimage
 
 gdal.UseExceptions()
 
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _cand in (_REPO_DIR, "/app"):
+    if os.path.isdir(os.path.join(_cand, "core")) and _cand not in sys.path:
+        sys.path.insert(0, _cand)
+        break
+
+try:
+    from core.thermal_sensors import inspect_image_thermal, lookup_thermal_sensor_profile
+except ImportError:  # pragma: no cover
+
+    def lookup_thermal_sensor_profile(_make, _model, _width, _height):
+        return None
+
+    def inspect_image_thermal(_path):
+        return None
+
+
 # Especificaciones del sensor térmico DJI Mavic 3 Enterprise Thermal (M3T)
 # Sensor: Uncooled VOx Microbolometer 640 x 512, Pixel Pitch: 12 µm, Focal length: ~9.1 mm
 DEFAULT_THERMAL_W = 640
@@ -55,6 +72,20 @@ DEFAULT_PIXEL_PITCH_UM = 12.0
 DEFAULT_FOCAL_MM = 9.1
 DEFAULT_FOCAL_PX = (DEFAULT_FOCAL_MM * 1000.0) / DEFAULT_PIXEL_PITCH_UM  # ~758.33 px
 DEFAULT_DFOV_DEG = 61.0  # Campo diagonal nominal DJI
+
+
+def resolve_pixel_pitch_um(
+    make: Optional[str],
+    model: Optional[str],
+    width: Optional[int],
+    height: Optional[int],
+) -> float:
+    """Resuelve el pixel pitch (µm) desde el perfil físico del sensor o cae a DEFAULT_PIXEL_PITCH_UM."""
+    profile = lookup_thermal_sensor_profile(make, model, width, height)
+    if profile is not None and profile.pixel_pitch_um > 0:
+        return float(profile.pixel_pitch_um)
+    return DEFAULT_PIXEL_PITCH_UM
+
 
 # Parámetros de detección de incendios (Wildfire mop-up)
 DEFAULT_TEMP_THRESHOLD = 88.0  # °C aparentes
@@ -416,11 +447,25 @@ def extract_metadata_from_geotiff(tif_path: str) -> Dict[str, Any]:
         for k in keys:
             for m in (all_meta, meta, exif_meta):
                 if k in m:
+                    raw_val = m[k]
                     try:
-                        return float(m[k])
+                        return float(raw_val)
                     except (ValueError, TypeError):
-                        pass
+                        s = str(raw_val).strip().strip("()")
+                        if s:
+                            try:
+                                return float(s.split()[0])
+                            except (ValueError, TypeError):
+                                pass
         return default
+
+    def get_str(keys: List[str]) -> Optional[str]:
+        for k in keys:
+            for m in (all_meta, meta, exif_meta):
+                val = m.get(k)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+        return None
 
     lat = get_float(["GPSLatitude", "EXIF_GPSLatitude", "Latitude"])
     lon = get_float(["GPSLongitude", "EXIF_GPSLongitude", "Longitude"])
@@ -438,6 +483,18 @@ def extract_metadata_from_geotiff(tif_path: str) -> Dict[str, Any]:
     else:
         h_acc = 3.0  # GNSS convencional sin RTK
 
+    make = get_str(["Make", "EXIF_Make", "TIFFTAG_MAKE"])
+    model = get_str(["Model", "EXIF_Model", "TIFFTAG_MODEL"])
+    if not make or not model:
+        try:
+            insp = inspect_image_thermal(tif_path)
+            if insp is not None:
+                make = make or insp.make
+                model = model or insp.model
+        except Exception:
+            pass
+    pixel_pitch_um = resolve_pixel_pitch_um(make, model, w, h)
+
     # Distancia focal desde tags
     focal_mm = get_float(["FocalLength", "EXIF_FocalLength"], default=DEFAULT_FOCAL_MM)
     calib_focal = get_float(["CalibratedFocalLength", "XMP:CalibratedFocalLength"], default=None)
@@ -445,7 +502,7 @@ def extract_metadata_from_geotiff(tif_path: str) -> Dict[str, Any]:
     if calib_focal is not None and calib_focal > 100.0:
         focal_px = calib_focal
     else:
-        focal_px = (focal_mm * 1000.0) / DEFAULT_PIXEL_PITCH_UM
+        focal_px = (focal_mm * 1000.0) / pixel_pitch_um
 
     # Si GDAL no guardó los tags EXIF directamente, intentar exiftool si está en el sistema
     if (lat is None or lon is None) and shutil.which("exiftool"):
@@ -467,10 +524,17 @@ def extract_metadata_from_geotiff(tif_path: str) -> Dict[str, Any]:
                 roll = float(d.get("GimbalRollDegree", roll or 0.0))
                 if "RtkStdLon" in d and "RtkStdLat" in d:
                     h_acc = max(float(d["RtkStdLon"]), float(d["RtkStdLat"])) * 2.0
-                if "CalibratedFocalLength" in d:
+                if not make and d.get("Make"):
+                    make = str(d["Make"]).strip()
+                if not model and d.get("Model"):
+                    model = str(d["Model"]).strip()
+                pixel_pitch_um = resolve_pixel_pitch_um(make, model, w, h)
+                if "CalibratedFocalLength" in d and float(d["CalibratedFocalLength"]) > 100.0:
                     focal_px = float(d["CalibratedFocalLength"])
                 elif "FocalLength" in d:
-                    focal_px = (float(d["FocalLength"]) * 1000.0) / DEFAULT_PIXEL_PITCH_UM
+                    focal_px = (float(d["FocalLength"]) * 1000.0) / pixel_pitch_um
+                elif calib_focal is None or calib_focal <= 100.0:
+                    focal_px = (focal_mm * 1000.0) / pixel_pitch_um
         except Exception:
             pass
 
@@ -486,6 +550,7 @@ def extract_metadata_from_geotiff(tif_path: str) -> Dict[str, Any]:
         "roll": roll,
         "h_acc": h_acc,
         "focal_px": focal_px,
+        "pixel_pitch_um": pixel_pitch_um,
     }
 
 

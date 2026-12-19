@@ -288,6 +288,7 @@ class TestRtkFlagYMrk:
         monkeypatch.setattr(subprocess, "run", _exiftool_f1)
         escribir_geo_txt([str(f1)], str(geo), 1)
         data = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert EXIF_CACHE_SCHEMA == 4
         assert data["schema"] == EXIF_CACHE_SCHEMA
         assert f1.name in data["entries"]
 

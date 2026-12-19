@@ -101,6 +101,22 @@ Calibration parameters are fully customizable via CLI, environment variables, or
 * **R-JPEG v1 Compatibility (Zenmuse H20T):** Automatically detects DIRP firmware constraints requiring humidity $\ge 20\%$ (returncode 253) and performs an immediate clamped fallback to guarantee 100% conversion success without manual intervention.
 * **Sidecar Metadata:** Every thermal conversion batch outputs a sidecar `thermal_params.json` documenting exact parameters applied and marking `"parameter_source": "custom" | "default_siata"`.
 
+### Thermal-Only Mode & Non-DIRP Thermal Cameras
+RAPTOR supports standalone thermal missions without RGB imagery (`--mode thermal` / `MODE=thermal`) as well as radiometric thermal cameras beyond DJI DIRP:
+* **Thermal-Only Mode (`--mode thermal`):** Runs full radiometric conversion, 3D thermal reconstruction (ODM), hotspot classification, and geovisor publication without requiring RGB photos.
+* **Auto-Detected Thermal Backends:**
+  * `dji_dirp`: DJI radiometric R-JPEG (`*_T.JPG` — M3T, M30T, H20T, M2EA, H30T) via `dji_irp`.
+  * `flir_rjpeg_native`: FLIR APP1 radiometric R-JPEG (Zenmuse XT-R/XT2, Vue/Duo Pro R, Tau2, Boson) decoded from embedded `RawThermalImage` and Planck constants.
+  * `radiometric_tiff`: Pre-calibrated single-band GeoTIFF/TIFF (`Float32`/`Float64` °C or `uint16` centi-/deci-Kelvin — Workswell WIRIS, MicaSense Altum, Sentera 6X, Pix4D/FLIR exports).
+* **CLI Flags & Rollback:**
+  * `--thermal-backend auto|dji_dirp|flir_rjpeg_native|radiometric_tiff`: override automatic backend detection.
+  * `--thermal-res-cm <float>`: override the thermal orthophoto resolution ceiling in cm/px (for low-resolution non-DIRP sensors, RAPTOR otherwise adapts to the flight's natural GSD).
+  * `RAPTOR_THERMAL_NON_DIRP=0`: instant rollback to legacy `*_T.JPG`-only detection and `dji_dirp` processing.
+* **Sensor Resolution Floor (`thermal-only` SfM):** Ultra-low-resolution LWIR arrays (`160×120`, e.g., an isolated MicaSense Altum band 6 stream without optical bands) do not yield enough distinctive keypoints for standalone monocular SfM in `thermal-only` mode and require the full multispectral rig block (bands 1–5 + LWIR). Standalone monocular `thermal-only` reconstruction is validated from `336×256` upward (Zenmuse XT-R, FLIR Vue/Tau2, `640×512` M3T/H20T/WIRIS).
+* **Thermal Trim & Hotspot Guards (`trim_thermal_native`):**
+  * **Cluster-aware relative despike + `3×3` impulse filter:** Removes cold anomalies (`med_9x9 - T > 10 °C`), isolated 1–2 px warm anomalies (`< 3` pixels in a `3×3` neighborhood with `T - med_9x9 > 5 °C` and `T <= 150 °C`), and any single-pixel warm impulse that exceeds all 8 immediate neighbors by `> 10 °C` (even on warm `>= 40 °C` backgrounds or adjacent to warm roofs), while preserving real multi-pixel fire hotspots.
+  * **Strong-relief, max-trim & border-hotspot guard (`RAPTOR_TRIM_THERMAL_HULL=auto|on|off`, default `auto`):** In `auto` mode, skips single-plane footprint hull trimming when sparse-cloud relief `p95 - p5 > max(80 m, 0.75 * AGL)` or when the hull would trim more than `RAPTOR_THNAT_MAX_TRIM_FRAC` (default `0.35`, i.e., `35%`) of valid thermal pixels, and rescues relative hotspot clusters (`T >= RAPTOR_THNAT_HOTSPOT_PROTECT_C` in `[20, 150] °C`, `T - med_9x9 > 10 °C`, `>= 3 px`) that intersect the hull border (`2 px` dilation capped to a `12 px` border band). `RAPTOR_TRIM_THERMAL_HULL=on` forces pure convex-hull clipping without relief/max-trim guards or border hotspot rescue; `off` disables spatial hull clipping.
+
 ---
 
 ## Geovisor & Sensor Outputs
@@ -536,7 +552,7 @@ Useful environment variables (`-e VAR=value`):
 
 | Variable | Default | Use |
 |---|---|---|
-| `MODE` | `rgb+thermal` | `rgb` to skip all thermal processing; `none` if the mission does NOT have an RGB/thermal flight (multispectral only, requires `/input_ms`) |
+| `MODE` | `rgb+thermal` | `rgb` to skip thermal processing; `thermal` for thermal-only (no RGB); `none` if the mission does NOT have an RGB/thermal flight (multispectral only, requires `/input_ms`) |
 | `SKIP_ODM` | `0` | `1` to reuse `processing/*_odm/` from a previous run |
 | `MS_SOURCE_DIR` | `/input_ms` | Source folder for the multispectral flight (the module runs ONLY if it exists) |
 | `DBAND` | `0` | `1` to also reconstruct the M3M's D band (visible mosaic, opt-in, requires `MS_SOURCE_DIR` with `*_D.JPG` files) |
@@ -556,6 +572,9 @@ Useful environment variables (`-e VAR=value`):
 | `RAPTOR_OPTIMIZE_DISK` | `1` | `1` = pass `--optimize-disk-space` (Phase 2 / `--fast-orthophoto`) + purge intermediates after export (`prepare_dband_odm.py` stages MakerNote-stripped copies via `cp --reflink=auto`, zero-cost CoW on btrfs/XFS or full copy on ext4); `0` = keep all ODM intermediates (rebuilds cleanly if prior run was purged) |
 | `RAPTOR_FORCE_ODM` | `0` | `1` = ignore `.raptor_odm_ok` reuse signature and force ODM rebuild |
 | `RAPTOR_CAMERA_SEED` | `1` | `1` = seed OpenSfM Brown-Conrady intrinsics via `--cameras` from DJI M3T factory parameters (from Terra AT calibration across two M3T units) or XMP `DewarpData` (`DewarpFlag=0`), preventing nadir focal-depth drift under OpenSfM's default focal prior while keeping fine auto-calibration enabled (existing `.raptor_odm_ok` caches without `camseed` rebuild once when enabled); `0` = disable |
+| `RAPTOR_TRIM_THERMAL_HULL` | `auto` | `auto` \| `on` \| `off`. Controls convex-hull edge trim on `thermal_orthomosaic.tif` (`auto` skips single-plane hull trim under strong relief `p95-p5 > max(80m, 0.75*AGL)` or excessive trim `> RAPTOR_THNAT_MAX_TRIM_FRAC` and rescues hull-crossing hotspots; `on` forces pure hull trim without border rescue; `off` disables spatial hull trim) |
+| `RAPTOR_THNAT_MAX_TRIM_FRAC` | `0.35` | Maximum fraction (`0.0–1.0`) of valid thermal pixels that `RAPTOR_TRIM_THERMAL_HULL=auto` allows the footprint hull to remove before aborting the hull trim |
+| `RAPTOR_THNAT_HOTSPOT_PROTECT_C` | `40.0` | Temperature threshold (`[20.0, 150.0]` °C) above which relative thermal hotspot clusters (`T - med_9x9 > 10 °C`, `>= 3 px`) crossing the hull boundary are rescued (`2 px` dilation within `12 px` of the hull) in `RAPTOR_TRIM_THERMAL_HULL=auto` |
 
 ### Delivering the products
 

@@ -48,6 +48,11 @@ MS_PATH = "outputs/multispectral_orthomosaic.tif"
 ODM_THNAT_DIR = os.environ.get("ODM_THNAT_DIR", "processing/thermal_native_odm")
 THNAT_ODM_SRC = os.path.join(ODM_THNAT_DIR, "odm_orthophoto/odm_orthophoto.tif")
 THNAT_RECON = os.path.join(ODM_THNAT_DIR, "opensfm/reconstruction.json")
+THNAT_DSM_PATH = os.path.join(ODM_THNAT_DIR, "odm_dem/dsm.tif")
+THNAT_META_PATH = os.path.join(ODM_THNAT_DIR, ".raptor_thermal_meta.json")
+_DEFAULT_THNAT_RECON = THNAT_RECON
+_DEFAULT_THNAT_DSM_PATH = THNAT_DSM_PATH
+_DEFAULT_THNAT_META_PATH = THNAT_META_PATH
 # Solo RESPALDO, para el caso de un raster sin proyección legible: la CRS real
 # se deriva del propio raster que se está recortando (ver _target_crs).
 UTM_EPSG = 32618
@@ -62,14 +67,108 @@ HULL_RGB_PATH = "outputs/hull_rgb.geojson"
 HULL_THERMAL_PATH = "outputs/hull_thermal.geojson"
 HULL_MS_PATH = "outputs/hull_multispectral.geojson"
 
+
+def _parse_float_env(var_name: str, default: float) -> float:
+    raw = os.environ.get(var_name)
+    if raw is not None and raw.strip() != "":
+        try:
+            val = float(raw)
+            if np.isfinite(val):
+                return val
+        except ValueError:
+            pass
+        print(f"  ⚠ {var_name}={raw!r} inválido — usando {default!r}")
+    return default
+
+
+def _parse_thnat_temp_min(default=-20.0):
+    return _parse_float_env("RAPTOR_THNAT_TEMP_MIN", default)
+
+
+def _parse_thnat_max_trim_frac(default: float = 0.35) -> float:
+    fallback = default if 0.0 <= default <= 1.0 else 0.35
+    val = _parse_float_env("RAPTOR_THNAT_MAX_TRIM_FRAC", fallback)
+    if 0.0 <= val <= 1.0:
+        return val
+    raw = os.environ.get("RAPTOR_THNAT_MAX_TRIM_FRAC")
+    print(f"  ⚠ RAPTOR_THNAT_MAX_TRIM_FRAC={raw!r} fuera de rango [0.0, 1.0] — usando {fallback}")
+    return fallback
+
+
+THNAT_HOTSPOT_PROTECT_MIN_C = 20.0
+THNAT_HOTSPOT_PROTECT_MAX_C = 150.0
+
+
+def _parse_thnat_hotspot_protect_c(default: float = 40.0) -> float:
+    fallback = default if THNAT_HOTSPOT_PROTECT_MIN_C <= default <= THNAT_HOTSPOT_PROTECT_MAX_C else 40.0
+    val = _parse_float_env("RAPTOR_THNAT_HOTSPOT_PROTECT_C", fallback)
+    if THNAT_HOTSPOT_PROTECT_MIN_C <= val <= THNAT_HOTSPOT_PROTECT_MAX_C:
+        return val
+    raw = os.environ.get("RAPTOR_THNAT_HOTSPOT_PROTECT_C")
+    print(
+        f"  ⚠ RAPTOR_THNAT_HOTSPOT_PROTECT_C={raw!r} fuera de rango "
+        f"[{THNAT_HOTSPOT_PROTECT_MIN_C:.1f}, {THNAT_HOTSPOT_PROTECT_MAX_C:.1f}] °C — usando {fallback:.1f}"
+    )
+    return fallback
+
+
+def _remove_stale_hull_geojson(path: str | None) -> None:
+    if path and os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _parse_trim_thermal_hull_mode(default: str = "auto") -> str:
+    raw = os.environ.get("RAPTOR_TRIM_THERMAL_HULL")
+    if raw is None or raw.strip() == "":
+        return default
+    mode = raw.strip().lower()
+    if mode in ("auto", "on", "off"):
+        return mode
+    if mode in ("1", "true", "yes"):
+        return "on"
+    if mode in ("0", "false", "no"):
+        return "off"
+    print(f"  ⚠ RAPTOR_TRIM_THERMAL_HULL={raw!r} inválido — usando {default!r}")
+    return default
+
+
+def _thnat_recon_path():
+    if THNAT_RECON != _DEFAULT_THNAT_RECON:
+        return THNAT_RECON
+    return os.path.join(ODM_THNAT_DIR, "opensfm/reconstruction.json")
+
+
+def _thnat_dsm_path():
+    if THNAT_DSM_PATH != _DEFAULT_THNAT_DSM_PATH:
+        return THNAT_DSM_PATH
+    return os.path.join(ODM_THNAT_DIR, "odm_dem/dsm.tif")
+
+
+def _thnat_meta_path():
+    if THNAT_META_PATH != _DEFAULT_THNAT_META_PATH:
+        return THNAT_META_PATH
+    return os.path.join(ODM_THNAT_DIR, ".raptor_thermal_meta.json")
+
+
 # Cotas físicas del sensor térmico (°C) — descarta valores fuera de rango
 # plausible como artefacto de blending/textura, no superficie real. Rango
 # amplio a propósito: en misiones de incendio los focos reales superan 60°C.
 # Sin relación con el recorte espacial (casco convexo, más abajo): esto es
 # limpieza de VALORES, no de extensión.
-THNAT_HARD_LO, THNAT_HARD_HI = -20.0, 150.0
+THNAT_TEMP_MIN = _parse_thnat_temp_min(-20.0)
+THNAT_HARD_LO, THNAT_HARD_HI = THNAT_TEMP_MIN, 150.0
 THNAT_DESPIKE_WIN = 9  # px: ventana de mediana para detectar spikes puntuales
 THNAT_DESPIKE_DEV = 10.0  # °C: desviación vs mediana local = spike (reemplaza por mediana)
+THNAT_HOTSPOT_MIN_CLUSTER_PX = 3  # px mínimos en vecindad 3×3 / clúster para proteger foco real
+THNAT_HOTSPOT_PROTECT_C = _parse_thnat_hotspot_protect_c(40.0)  # °C (= TERM_BREAKS[0]), rango [20, 150]
+THNAT_HOTSPOT_DILATE_PX = 2  # px de contexto térmico preservados alrededor de focos en borde
+THNAT_HOTSPOT_BORDER_BAND_PX = 12  # px: franja máxima fuera del casco para rescate de focos que cruzan borde
+THNAT_RELIEF_MIN_M = 80.0  # m: piso absoluto de relieve (p95-p5) antes de omitir casco de plano único
+THNAT_RELIEF_AGL_FACTOR = 0.75  # múltiplo de AGL por encima del cual un plano z_ref único es inválido
+THNAT_MAX_TRIM_FRAC = _parse_thnat_max_trim_frac(0.35)  # fracción máx recortable por casco en modo auto
 
 
 def _target_crs(proj_wkt):
@@ -111,6 +210,146 @@ def _aa_to_R(aa):
             [uz * ux * t - uy * s, uz * uy * t + ux * s, c + uz * uz * t],
         ]
     )
+
+
+def _shot_center(shot):
+    """Centro de cámara en coordenadas locales OpenSfM: C = -R^T @ t."""
+    R = _aa_to_R(shot["rotation"])
+    t = np.asarray(shot["translation"], dtype=float)
+    return -R.T @ t
+
+
+def _select_main_reconstruction(data):
+    """Devuelve la reconstrucción principal de OpenSfM (la de más shots)."""
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        candidates = [rec for rec in data if isinstance(rec, dict)]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda rec: len(rec["shots"]) if isinstance(rec.get("shots"), dict) else 0)
+    return None
+
+
+AGL_TIPICO_M = 80.0
+_SPARSE_AGL_MIN_CAMS = 3
+_SPARSE_AGL_MIN_POINTS = 10
+_SPARSE_AGL_MIN_M = 5.0
+_SPARSE_AGL_MAX_M = 2000.0
+
+
+def _extract_georef_sparse_point_zs(rec: dict) -> list[float] | None:
+    """Extrae las cotas Z finitas de `points` si la reconstrucción trae
+    `reference_lla` válido y al menos `_SPARSE_AGL_MIN_POINTS` (10) puntos."""
+    ref_lla = rec.get("reference_lla")
+    if not isinstance(ref_lla, dict) or ref_lla.get("latitude") is None or ref_lla.get("longitude") is None:
+        return None
+    points = rec.get("points")
+    if not isinstance(points, dict):
+        return None
+    pt_zs: list[float] = []
+    for pt in points.values():
+        if not isinstance(pt, dict):
+            continue
+        coords = pt.get("coordinates")
+        if not isinstance(coords, (list, tuple)) or len(coords) < 3:
+            continue
+        raw_z = coords[2]
+        if isinstance(raw_z, bool):
+            continue
+        try:
+            pz = float(raw_z)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(pz):
+            pt_zs.append(pz)
+    if len(pt_zs) < _SPARSE_AGL_MIN_POINTS:
+        return None
+    return pt_zs
+
+
+def _estimate_agl_from_reconstruction(recon_path: str) -> float | None:
+    """Estima el AGL (altura sobre el terreno) en metros desde la nube dispersa
+    de un opensfm/reconstruction.json: median(camera_z) - median(sparse_points_z).
+
+    Toma la reconstrucción principal (la que más shots tiene), exige al menos 3
+    cámaras válidas y 10 puntos 3D con Z finita, y valida un rango físico
+    razonable [5, 2000] m. Devuelve None si faltan datos o el valor queda fuera
+    de rango.
+    """
+    if not recon_path or not os.path.isfile(recon_path):
+        return None
+    try:
+        with open(recon_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+
+    rec = _select_main_reconstruction(data)
+    if rec is None:
+        return None
+
+    shots = rec.get("shots")
+    if not isinstance(shots, dict):
+        return None
+    pt_zs = _extract_georef_sparse_point_zs(rec)
+    if pt_zs is None:
+        return None
+
+    cam_zs = []
+    for shot in shots.values():
+        if not isinstance(shot, dict):
+            continue
+        rot = shot.get("rotation")
+        trans = shot.get("translation")
+        if not (
+            isinstance(rot, (list, tuple)) and len(rot) == 3 and isinstance(trans, (list, tuple)) and len(trans) == 3
+        ):
+            continue
+        try:
+            cz = float(_shot_center(shot)[2])
+        except Exception:
+            continue
+        if np.isfinite(cz):
+            cam_zs.append(cz)
+
+    if len(cam_zs) < _SPARSE_AGL_MIN_CAMS:
+        return None
+
+    agl = float(np.median(cam_zs) - np.median(pt_zs))
+    if not np.isfinite(agl) or not (_SPARSE_AGL_MIN_M <= agl <= _SPARSE_AGL_MAX_M):
+        return None
+    return agl
+
+
+def _estimate_relief_from_reconstruction(recon_path: str) -> float | None:
+    """Estima el relieve vertical robusto (p95 - p5 en metros) desde `points`
+    de la reconstrucción principal de OpenSfM.
+
+    Exige `reference_lla` válido y al menos 10 puntos 3D con Z finita. El rango
+    interpercentil p95-p5 ignora outliers extremos de triangulación SfM.
+    """
+    if not recon_path or not os.path.isfile(recon_path):
+        return None
+    try:
+        with open(recon_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+
+    rec = _select_main_reconstruction(data)
+    if rec is None:
+        return None
+
+    pt_zs = _extract_georef_sparse_point_zs(rec)
+    if pt_zs is None:
+        return None
+
+    p5, p95 = np.percentile(pt_zs, [5, 95])
+    relief = float(p95 - p5)
+    if not np.isfinite(relief) or relief < 0.0:
+        return None
+    return relief
 
 
 RGB_OV_ZBANDS = 5  # nº de bandas de elevación para el solape de cámaras.
@@ -156,7 +395,9 @@ def _rgb_camera_overlap(gt, W, H, recon_path=None, proj_wkt=None):
 
     with open(recon_path) as f:
         data = json.load(f)
-    rec = data[0] if isinstance(data, list) else data
+    rec = _select_main_reconstruction(data)
+    if not rec or not rec.get("shots") or not rec.get("cameras"):
+        return None, None, None, None
     cam = list(rec["cameras"].values())[0]
     w, h = cam["width"], cam["height"]
     sc = max(w, h)
@@ -172,25 +413,62 @@ def _rgb_camera_overlap(gt, W, H, recon_path=None, proj_wkt=None):
     ref_e, ref_n = tr.transform(ref["longitude"], ref["latitude"])
 
     cf = RGB_OV_COARSE
-    gw, gh = W // cf, H // cf
+    gw, gh = max(1, W // cf), max(1, H // cf)
     res = gt[1] * cf
     x0, y0 = gt[0], gt[3]
     gx = x0 + (np.arange(gw) + 0.5) * res
     gy = y0 - (np.arange(gh) + 0.5) * res
 
-    z_local = np.zeros((gh, gw), np.float32)
+    shots = list(rec["shots"].values())
+    all_Cz = [float(_shot_center(shot)[2]) for shot in shots]
+    cam_z_median = float(np.median(all_Cz)) if all_Cz else 0.0
+
+    z_local = None
     z_bands = np.array([0.0])
+    dsm_src = None
+    using_thnat_dsm = False
     if os.path.isfile(DSM_PATH):
-        dd = gdal.Open(DSM_PATH)
+        dsm_src = DSM_PATH
+    else:
+        thnat_dsm = _thnat_dsm_path()
+        if os.path.isfile(thnat_dsm):
+            dsm_src = thnat_dsm
+            using_thnat_dsm = True
+
+    if dsm_src is not None:
+        dd = gdal.Open(dsm_src)
         zsrc = dd.GetRasterBand(1).ReadAsArray(buf_xsize=gw, buf_ysize=gh).astype(np.float32)
         dd = None
         bad = ~np.isfinite(zsrc) | (zsrc < -500)
-        if bad.any() and (~bad).any():
-            zsrc[bad] = np.median(zsrc[~bad])
-        z_local = zsrc
-        zvalid = z_local[np.isfinite(z_local)]
-        if zvalid.size:
-            z_bands = np.unique(np.percentile(zvalid, np.linspace(0, 100, RGB_OV_ZBANDS + 1)))
+        if (~bad).any():
+            zvalid_raw = zsrc[~bad]
+            dsm_lo, dsm_hi = float(zvalid_raw.min()), float(zvalid_raw.max())
+            if using_thnat_dsm and not (dsm_lo - 500.0 <= cam_z_median <= dsm_hi + 2000.0):
+                print(
+                    f"  solape de cámaras: DSM térmico {dsm_src} desalineado en Z "
+                    f"(cam_z_median={cam_z_median:.1f} m vs DSM [{dsm_lo:.1f}, {dsm_hi:.1f}] m) — ignorando DSM"
+                )
+            else:
+                if using_thnat_dsm:
+                    print(f"  solape de cámaras: sin {DSM_PATH} — usando DSM térmico {dsm_src}")
+                if bad.any():
+                    zsrc[bad] = np.median(zvalid_raw)
+                z_local = zsrc
+                zvalid = z_local[np.isfinite(z_local)]
+                if zvalid.size:
+                    z_bands = np.unique(np.percentile(zvalid, np.linspace(0, 100, RGB_OV_ZBANDS + 1)))
+
+    if z_local is None:
+        agl_hint = _reference_agl_m(recon_path=recon_path) or AGL_TIPICO_M
+        z_est = cam_z_median - agl_hint
+        z_local = np.full((gh, gw), z_est, dtype=np.float32)
+        z_bands = np.array([z_est], dtype=np.float32)
+        print(
+            f"  solape de cámaras: sin DSM — usando plano estimado "
+            f"cam_z_median - agl_hint = {z_est:.1f} m "
+            f"(cam_z_median={cam_z_median:.1f} m, agl_hint={agl_hint:.1f} m)"
+        )
+
     if z_bands.size < 2:
         z_bands = np.array([float(z_local.mean()) - 1, float(z_local.mean()) + 1])
     band_idx = np.clip(np.digitize(z_local, z_bands[1:-1]), 0, len(z_bands) - 2)
@@ -232,7 +510,6 @@ def _rgb_camera_overlap(gt, W, H, recon_path=None, proj_wkt=None):
         d = R.T @ np.array([0.0, 0.0, 1.0])
         return np.degrees(np.arccos(np.clip(-d[2], -1.0, 1.0)))
 
-    shots = list(rec["shots"].values())
     ov = np.zeros((gh, gw), np.int32)
     ovc = np.zeros((gh, gw), np.int32)
     ovn = np.zeros((gh, gw), np.int32)
@@ -263,7 +540,7 @@ def _rgb_camera_overlap(gt, W, H, recon_path=None, proj_wkt=None):
     return g(ov), g(ovc), g(ovn), cf
 
 
-def _reference_agl_m(dsm_path=DSM_PATH):
+def _reference_agl_m(dsm_path=DSM_PATH, recon_path=None):
     """AGL (altura real de vuelo sobre el terreno) de referencia para
     sensores cuyo PROPIO reconstruction.json no está alineado con la
     elevación real del DSM (ver z_ref en _footprint_hull_mask) — reportado
@@ -274,24 +551,22 @@ def _reference_agl_m(dsm_path=DSM_PATH):
     esa misión), y eso desalineaba su casco frente al de RGB en vez de
     achicarlo correctamente.
 
-    Se deriva de RGB_RECON (o MS_RECON si no hay RGB) — el que SÍ suele
-    alinear con el DSM — y se reusa para cualquier otro sensor de la MISMA
-    misión, ya que todos vuelan a la vez. Devuelve None si ninguno de los
-    dos alinea (misión sin RGB ni multiespectral, o sin DSM)."""
-    for recon_path in (RGB_RECON, MS_RECON):
-        if not os.path.isfile(recon_path) or not os.path.isfile(dsm_path):
+    Cadena de prioridad (cuando no hay DSM directo para el sensor):
+      1. RGB_RECON / MS_RECON alineados contra dsm_path.
+      2. Nube dispersa OpenSfM del propio reconstruction.json (recon_path o
+         THNAT_RECON): median(camera_z) - median(sparse_points_z).
+      3. median_relative_altitude_m desde .raptor_thermal_meta.json.
+      4. None (el caller cae a AGL_TIPICO_M = 80.0 m)."""
+    for ref_recon in (RGB_RECON, MS_RECON):
+        if not os.path.isfile(ref_recon) or not os.path.isfile(dsm_path):
             continue
         try:
-            with open(recon_path) as f:
+            with open(ref_recon) as f:
                 data = json.load(f)
-            rec = data[0] if isinstance(data, list) else data
-            if not rec.get("shots"):
+            rec = _select_main_reconstruction(data)
+            if not rec or not rec.get("shots"):
                 continue
-            all_Cz = []
-            for shot in rec["shots"].values():
-                R = _aa_to_R(shot["rotation"])
-                t = np.array(shot["translation"])
-                all_Cz.append(float((-R.T @ t)[2]))
+            all_Cz = [float(_shot_center(shot)[2]) for shot in rec["shots"].values()]
             cam_z_median = float(np.median(all_Cz))
             dd = gdal.Open(dsm_path)
             zarr = dd.GetRasterBand(1).ReadAsArray()
@@ -304,6 +579,24 @@ def _reference_agl_m(dsm_path=DSM_PATH):
                 return cam_z_median - float(np.median(zvalid))
         except Exception:
             continue
+    target_recon = recon_path if recon_path is not None else _thnat_recon_path()
+    agl_sparse = _estimate_agl_from_reconstruction(target_recon)
+    if agl_sparse is not None:
+        print(f"  AGL estimado desde nube dispersa OpenSfM: {agl_sparse:.1f} m")
+        return agl_sparse
+    meta_path = _thnat_meta_path()
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            if isinstance(meta, dict):
+                val = meta.get("median_relative_altitude_m")
+                if val is not None and not isinstance(val, bool):
+                    agl = float(val)
+                    if np.isfinite(agl) and agl > 0.0:
+                        return agl
+        except Exception:
+            pass
     return None
 
 
@@ -353,8 +646,8 @@ def _footprint_hull_mask(
 
     with open(recon_path) as f:
         data = json.load(f)
-    rec = data[0] if isinstance(data, list) else data
-    if not rec.get("shots"):
+    rec = _select_main_reconstruction(data)
+    if not rec or not rec.get("shots"):
         return None
     cam = list(rec["cameras"].values())[0]
     w, h = cam["width"], cam["height"]
@@ -396,8 +689,6 @@ def _footprint_hull_mask(
     # de vuelo de mapeo). Ninguno de los dos necesita ser exacto: un error
     # de Z solo corre el CONTORNO del casco unos metros (ver buffer_m), no
     # cambia sistemáticamente si un punto cae adentro o afuera.
-    AGL_TIPICO_M = agl_hint_m if agl_hint_m is not None else 80.0
-
     # Las posiciones de cámara son confiables TAL CUAL — OpenSfM las ancla con
     # el GPS del EXIF como prior, y confirmado en vivo sobre una misión real:
     # el bbox de posiciones de RGB y del térmico (los dos sensores de esta
@@ -414,14 +705,12 @@ def _footprint_hull_mask(
     all_C = []
     all_Cz = []
     for shot in rec["shots"].values():
-        R = _aa_to_R(shot["rotation"])
-        t = np.array(shot["translation"])
-        C = -R.T @ t
+        C = _shot_center(shot)
         all_C.append((ref_e + C[0], ref_n + C[1]))
         all_Cz.append(C[2])
     all_C = np.array(all_C)
     cam_z_median = float(np.median(all_Cz))
-    z_ref = cam_z_median - AGL_TIPICO_M  # respaldo: frame propio de este sensor
+    z_ref = None
     if os.path.isfile(dsm_path):
         dd = gdal.Open(dsm_path)
         zarr = dd.GetRasterBand(1).ReadAsArray()
@@ -436,6 +725,17 @@ def _footprint_hull_mask(
             # una cámara real) ni absurdamente por encima.
             if dsm_lo - 500.0 <= cam_z_median <= dsm_hi + 2000.0:
                 z_ref = float(np.median(zvalid))
+    if z_ref is None:
+        if agl_hint_m is not None:
+            agl_m = agl_hint_m
+        else:
+            agl_sparse = _estimate_agl_from_reconstruction(recon_path)
+            if agl_sparse is not None:
+                print(f"  AGL estimado desde nube dispersa OpenSfM: {agl_sparse:.1f} m")
+                agl_m = agl_sparse
+            else:
+                agl_m = AGL_TIPICO_M
+        z_ref = cam_z_median - agl_m  # respaldo: frame propio de este sensor
     # Bbox real de cámaras, SIN margen: ya son posiciones confiables (ver el
     # comentario de arriba) — un colchón "por las dudas" solo vuelve a
     # inflar el casco. Solo se usa para el guard de POSICIÓN de cámara (una
@@ -572,6 +872,9 @@ def trim_rgb():
     # Fuente: el ortofoto crudo de ODM con su alpha real de malla 3D (no el
     # producto ya procesado — siempre se recalcula desde la fuente original).
     src = RGB_ODM_SRC if os.path.isfile(RGB_ODM_SRC) else RGB_PATH
+    if not os.path.isfile(src):
+        print(f"  ⚠ {src} no encontrado — sin recorte RGB")
+        return
     ds = gdal.Open(src)
     gt, proj = ds.GetGeoTransform(), ds.GetProjection()
     W, H = ds.RasterXSize, ds.RasterYSize
@@ -659,7 +962,17 @@ def trim_multispectral():
         )
 
     before = int(valid.sum())
-    valid = _apply_hull(valid, MS_RECON, gt, W, H, proj, "MS", geojson_out=HULL_MS_PATH, agl_hint_m=_reference_agl_m())
+    valid = _apply_hull(
+        valid,
+        MS_RECON,
+        gt,
+        W,
+        H,
+        proj,
+        "MS",
+        geojson_out=HULL_MS_PATH,
+        agl_hint_m=_reference_agl_m(recon_path=MS_RECON),
+    )
     after = int(valid.sum())
     print(
         f"Multiespectral: válidos antes={before:,} ({100 * before / valid.size:.1f}%) "
@@ -739,31 +1052,177 @@ def trim_thermal_native():
     ds = None
     before = int(valid.sum())
 
-    # Despike: spikes locales (ruido de sensor/textura) → mediana local.
-    # Conserva cobertura; respeta bordes térmicos reales (más anchos que la
-    # ventana de mediana).
+    hotspot_protect_c = _parse_thnat_hotspot_protect_c(THNAT_HOTSPOT_PROTECT_C)
+    min_cluster_px = max(1, int(THNAT_HOTSPOT_MIN_CLUSTER_PX))
+
+    # Despike relativo consciente de clústeres + detector de impulso en anillo 3×3:
+    # - Reemplaza anomalías frías (med - a > THNAT_DESPIKE_DEV).
+    # - Reemplaza anomalías calientes (a - med > THNAT_DESPIKE_DEV) si:
+    #     1) sobresalen > THNAT_DESPIKE_DEV sobre TODOS sus 8 vecinos inmediatos
+    #        (impulso puntual incluso junto a un techo caliente o en escena >= 40 °C),
+    #     2) carecen de soporte relativo en vecindad 3×3 (< min_cluster_px píxeles
+    #        con a - med > 0.5 * THNAT_DESPIKE_DEV y a <= THNAT_HARD_HI), o
+    #     3) superan THNAT_HARD_HI.
     a_fill = np.where(valid, a, np.nanmedian(a[valid]) if valid.any() else 0.0)
     med = ndimage.median_filter(a_fill, size=THNAT_DESPIKE_WIN)
-    spike = valid & (np.abs(a - med) > THNAT_DESPIKE_DEV)
+    cold_anom = valid & ((med - a) > THNAT_DESPIKE_DEV)
+    warm_anom = valid & ((a - med) > THNAT_DESPIKE_DEV)
+    if warm_anom.any():
+        hot_support = valid & (a <= THNAT_HARD_HI) & ((a - med) > 0.5 * THNAT_DESPIKE_DEV)
+        hot_neighbors = ndimage.convolve(
+            hot_support.astype(np.uint8),
+            np.ones((3, 3), dtype=np.uint8),
+            mode="constant",
+            cval=0,
+        )
+        ring_fp = np.ones((3, 3), dtype=bool)
+        ring_fp[1, 1] = False
+        ring_max = ndimage.maximum_filter(
+            np.where(valid & np.isfinite(a), a, np.float32(-np.inf)),
+            footprint=ring_fp,
+            mode="constant",
+            cval=float("-inf"),
+        )
+        is_impulse_warm = np.isfinite(ring_max) & ((a - ring_max) > THNAT_DESPIKE_DEV)
+        warm_spike = warm_anom & (is_impulse_warm | (hot_neighbors < min_cluster_px) | (a > THNAT_HARD_HI))
+        protected_hot = warm_anom & ~warm_spike
+    else:
+        protected_hot = np.zeros_like(valid, dtype=bool)
+        warm_spike = warm_anom
+    spike = cold_anom | warm_spike
     a[spike] = med[spike]
-    print(f"  despike: {int(spike.sum()):,} px reemplazados por mediana local (|ΔT|>{THNAT_DESPIKE_DEV}°C)")
+    print(
+        f"  despike: {int(spike.sum()):,} px reemplazados por mediana local "
+        f"(|ΔT|>{THNAT_DESPIKE_DEV}°C; focos calientes protegidos={int(protected_hot.sum()):,} px)"
+    )
 
     # Cota física dura: valores fuera de rango plausible del sensor → nodata.
-    extreme = valid & ((a < THNAT_HARD_LO) | (a > THNAT_HARD_HI))
+    thnat_lo = _parse_thnat_temp_min(THNAT_TEMP_MIN if THNAT_TEMP_MIN != -20.0 else THNAT_HARD_LO)
+    extreme = valid & ((a < thnat_lo) | (a > THNAT_HARD_HI))
     valid = valid & ~extreme
-    print(f"  extremos físicos (fuera [{THNAT_HARD_LO:.0f},{THNAT_HARD_HI:.0f}]°C): {int(extreme.sum()):,} px")
+    print(f"  extremos físicos (fuera [{thnat_lo:.0f},{THNAT_HARD_HI:.0f}]°C): {int(extreme.sum()):,} px")
 
-    valid = _apply_hull(
-        valid, THNAT_RECON, gt, W, H, proj, "térmico", geojson_out=HULL_THERMAL_PATH, agl_hint_m=_reference_agl_m()
-    )
+    hull_mode = _parse_trim_thermal_hull_mode("auto")
+    recon_path = _thnat_recon_path()
+    apply_hull = True
+    agl_hint_m = None
+    rescued_px = 0
+
+    if hull_mode == "off":
+        apply_hull = False
+        print("  Térmico: RAPTOR_TRIM_THERMAL_HULL=off — se omite recorte espacial por casco convexo")
+    else:
+        # Prioridad original RGB/MS vs DSM -> nube térmica -> meta -> 80 m para proyectar el casco
+        agl_hint_m = _reference_agl_m(recon_path=recon_path)
+        if hull_mode == "auto":
+            # La guarda de relieve compara contra el AGL propio del vuelo térmico primero
+            th_agl = _estimate_agl_from_reconstruction(recon_path) or agl_hint_m or AGL_TIPICO_M
+            relief_m = _estimate_relief_from_reconstruction(recon_path)
+            relief_limit_m = max(THNAT_RELIEF_MIN_M, THNAT_RELIEF_AGL_FACTOR * th_agl)
+            if relief_m is not None and relief_m > relief_limit_m:
+                apply_hull = False
+                print(
+                    f"Térmico: relieve fuerte (p95-p5={relief_m:.1f} m vs AGL={th_agl:.1f} m) "
+                    f"— se omite recorte por casco de plano único para preservar cobertura y focos"
+                )
+
+    if not apply_hull:
+        _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+    else:
+        valid_pre_hull = valid
+        mask = _footprint_hull_mask(
+            recon_path,
+            gt,
+            W,
+            H,
+            proj,
+            geojson_out=HULL_THERMAL_PATH,
+            agl_hint_m=agl_hint_m,
+        )
+        if mask is None:
+            _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+            print(f"  ⚠ {recon_path} no encontrado — sin recorte por casco convexo (térmico)")
+        else:
+            before_hull = int(valid_pre_hull.sum())
+            after_hull_raw = int((valid_pre_hull & mask).sum())
+            if before_hull > 0 and after_hull_raw == 0:
+                _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+                print(
+                    f"  ⚠ El casco convexo (térmico) no se superpone con los píxeles válidos "
+                    f"({before_hull:,} px) — conservando ortomosaico original"
+                )
+            else:
+                max_trim_frac = _parse_thnat_max_trim_frac(THNAT_MAX_TRIM_FRAC)
+                trim_frac = (before_hull - after_hull_raw) / before_hull if before_hull > 0 else 0.0
+                if hull_mode == "auto" and trim_frac > max_trim_frac:
+                    _remove_stale_hull_geojson(HULL_THERMAL_PATH)
+                    print(
+                        f"  ⚠ Térmico: casco convexo recortaría {100 * trim_frac:.1f}% "
+                        f"(>{100 * max_trim_frac:.1f}% máx, RAPTOR_THNAT_MAX_TRIM_FRAC) "
+                        f"— se omite recorte por casco para preservar cobertura"
+                    )
+                else:
+                    valid = valid_pre_hull & mask
+                    raw_hull_trimmed = before_hull - after_hull_raw
+                    if hull_mode == "auto":
+                        hot_cand = valid_pre_hull & (a >= hotspot_protect_c) & ((a - med) > THNAT_DESPIKE_DEV)
+                        if hot_cand.any():
+                            labels, n_labels = ndimage.label(hot_cand, structure=np.ones((3, 3), dtype=np.uint8))
+                            if n_labels > 0:
+                                if min_cluster_px <= 1:
+                                    hot_clusters = hot_cand
+                                else:
+                                    counts = np.bincount(labels.ravel())
+                                    counts[0] = 0
+                                    hot_clusters = (counts >= min_cluster_px)[labels]
+                                touching_ids = np.unique(labels[mask & hot_clusters])
+                                touching_ids = touching_ids[touching_ids > 0]
+                                if touching_ids.size > 0:
+                                    keep_id = np.zeros(n_labels + 1, dtype=bool)
+                                    keep_id[touching_ids] = True
+                                    rescued_clusters = keep_id[labels]
+                                    border_band = ndimage.binary_dilation(
+                                        mask,
+                                        iterations=THNAT_HOTSPOT_BORDER_BAND_PX,
+                                    )
+                                    hot_keep = (
+                                        ndimage.binary_dilation(
+                                            rescued_clusters,
+                                            structure=np.ones((3, 3), dtype=bool),
+                                            iterations=THNAT_HOTSPOT_DILATE_PX,
+                                        )
+                                        & valid_pre_hull
+                                        & border_band
+                                    )
+                                    rescued_px = int((hot_keep & ~valid).sum())
+                                    if rescued_px > 0:
+                                        valid = valid | hot_keep
+                    net_hull_trimmed = before_hull - int(valid.sum())
+                    if rescued_px > 0:
+                        print(
+                            f"  protección de focos (>={hotspot_protect_c:.1f}°C): "
+                            f"+{rescued_px:,} px rescatados en borde del casco"
+                        )
+                        print(
+                            f"  casco convexo de huellas (térmico): "
+                            f"−{net_hull_trimmed:,} px recorte neto "
+                            f"(bruto −{raw_hull_trimmed:,} px, +{rescued_px:,} px rescatados en borde)"
+                        )
+                    else:
+                        print(
+                            f"  casco convexo de huellas (térmico): "
+                            f"−{net_hull_trimmed:,} px fuera del área realmente fotografiada"
+                        )
     after = int(valid.sum())
+    rescued_note = f"  (rescatados en borde={rescued_px:,} px)" if rescued_px > 0 else ""
     print(
         f"Térmico: válidos antes={before:,} ({100 * before / valid.size:.1f}%) "
         f"después={after:,} ({100 * after / valid.size:.1f}%)  "
-        f"recortado={100 * (before - after) / max(before, 1):.2f}%"
+        f"recortado={100 * (before - after) / max(before, 1):.2f}%{rescued_note}"
     )
 
     out = np.where(valid, a, np.nan)
+    os.makedirs(os.path.dirname(TH_PATH) or ".", exist_ok=True)
     drv = gdal.GetDriverByName("GTiff")
     o = drv.Create(TH_PATH, W, H, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_NEEDED"])
     o.SetGeoTransform(gt)
@@ -772,7 +1231,10 @@ def trim_thermal_native():
     o.GetRasterBand(1).SetNoDataValue(float("nan"))
     o = None
     vals = out[np.isfinite(out)]
-    print(f"✅ {TH_PATH}  T {vals.min():.1f}-{vals.max():.1f}°C")
+    if vals.size:
+        print(f"✅ {TH_PATH}  T {vals.min():.1f}-{vals.max():.1f}°C")
+    else:
+        print(f"✅ {TH_PATH}  (sin píxeles válidos)")
 
 
 def trim_dsm():
