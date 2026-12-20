@@ -85,6 +85,24 @@ def _parse_thnat_temp_min(default=-20.0):
     return _parse_float_env("RAPTOR_THNAT_TEMP_MIN", default)
 
 
+def _parse_thnat_temp_max(default=150.0):
+    return _parse_float_env("RAPTOR_THNAT_TEMP_MAX", default)
+
+
+def _parse_ms_reflectance_bounds(default_min: float = 0.0, default_max: float = 2.0) -> tuple[float, float]:
+    fb_min, fb_max = (default_min, default_max) if (default_min >= 0.0 and default_min < default_max) else (0.0, 2.0)
+    lo = _parse_float_env("RAPTOR_MS_REFLECTANCE_MIN", fb_min)
+    hi = _parse_float_env("RAPTOR_MS_REFLECTANCE_MAX", fb_max)
+    if lo >= 0.0 and lo < hi:
+        return lo, hi
+    print(
+        f"  ⚠ Rango de reflectancia inválido RAPTOR_MS_REFLECTANCE_MIN={lo:g}, "
+        f"RAPTOR_MS_REFLECTANCE_MAX={hi:g} (se exige 0 <= min < max) "
+        f"— usando [{fb_min:g}, {fb_max:g}]"
+    )
+    return fb_min, fb_max
+
+
 def _parse_thnat_max_trim_frac(default: float = 0.35) -> float:
     fallback = default if 0.0 <= default <= 1.0 else 0.35
     val = _parse_float_env("RAPTOR_THNAT_MAX_TRIM_FRAC", fallback)
@@ -153,13 +171,20 @@ def _thnat_meta_path():
     return os.path.join(ODM_THNAT_DIR, ".raptor_thermal_meta.json")
 
 
+# Cotas físicas de reflectancia multiespectral: descarta rellenos sin NoData
+# de ODM (p.ej. 2^32 en huecos alpha=0), reflectancias negativas por ringing
+# de mvstex y desbordes O(10^8). El techo 2.0 conserva reflejos especulares
+# reales ligeramente > 1.0 mientras elimina al 100 % valores no físicos.
+MS_REFLECTANCE_MIN, MS_REFLECTANCE_MAX = _parse_ms_reflectance_bounds(0.0, 2.0)
+
 # Cotas físicas del sensor térmico (°C) — descarta valores fuera de rango
 # plausible como artefacto de blending/textura, no superficie real. Rango
 # amplio a propósito: en misiones de incendio los focos reales superan 60°C.
 # Sin relación con el recorte espacial (casco convexo, más abajo): esto es
 # limpieza de VALORES, no de extensión.
 THNAT_TEMP_MIN = _parse_thnat_temp_min(-20.0)
-THNAT_HARD_LO, THNAT_HARD_HI = THNAT_TEMP_MIN, 150.0
+THNAT_TEMP_MAX = _parse_thnat_temp_max(150.0)
+THNAT_HARD_LO, THNAT_HARD_HI = THNAT_TEMP_MIN, THNAT_TEMP_MAX
 THNAT_DESPIKE_WIN = 9  # px: ventana de mediana para detectar spikes puntuales
 THNAT_DESPIKE_DEV = 10.0  # °C: desviación vs mediana local = spike (reemplaza por mediana)
 THNAT_HOTSPOT_MIN_CLUSTER_PX = 3  # px mínimos en vecindad 3×3 / clúster para proteger foco real
@@ -951,15 +976,37 @@ def trim_multispectral():
     # Pass 1: construir máscara booleana en tiras (1 byte/px)
     valid = np.zeros((H, W), dtype=bool)
     in_bands = [ds.GetRasterBand(i + 1) for i in range(nb)]
+    in_alpha_band = ds.GetRasterBand(n_total) if has_alpha else None
+    ms_min, ms_max = _parse_ms_reflectance_bounds(MS_REFLECTANCE_MIN, MS_REFLECTANCE_MAX)
+    rejected_alpha = 0
+    rejected_range = 0
 
     for yoff in range(0, H, STRIP_ROWS):
         num_rows = min(STRIP_ROWS, H - yoff)
+        if in_alpha_band is not None:
+            strip_alpha = in_alpha_band.ReadAsArray(0, yoff, W, num_rows).astype(np.float32)
+            alpha_ok = np.isfinite(strip_alpha) & (strip_alpha > 0)
+            rejected_alpha += int((~alpha_ok).sum())
+        else:
+            alpha_ok = np.ones((num_rows, W), dtype=bool)
+
         strip_spectral = np.stack(
             [in_bands[i].ReadAsArray(0, yoff, W, num_rows).astype(np.float32) for i in range(nb)], axis=0
         )
-        valid[yoff : yoff + num_rows] = np.isfinite(strip_spectral).all(axis=0) & (
-            np.nanmean(strip_spectral, axis=0) > 0
+        spectral_in_range = (
+            np.isfinite(strip_spectral).all(axis=0)
+            & (strip_spectral >= ms_min).all(axis=0)
+            & (strip_spectral <= ms_max).all(axis=0)
         )
+        with np.errstate(invalid="ignore", over="ignore"):
+            spectral_pos = np.mean(strip_spectral, axis=0) > 0
+        rejected_range += int((alpha_ok & ~spectral_in_range).sum())
+        valid[yoff : yoff + num_rows] = alpha_ok & spectral_in_range & spectral_pos
+
+    print(
+        f"  multiespectral filtro: alpha<=0={rejected_alpha:,} px, "
+        f"reflectancia fuera [{ms_min:g},{ms_max:g}]={rejected_range:,} px"
+    )
 
     before = int(valid.sum())
     valid = _apply_hull(
@@ -1054,6 +1101,11 @@ def trim_thermal_native():
 
     hotspot_protect_c = _parse_thnat_hotspot_protect_c(THNAT_HOTSPOT_PROTECT_C)
     min_cluster_px = max(1, int(THNAT_HOTSPOT_MIN_CLUSTER_PX))
+    thnat_lo = _parse_thnat_temp_min(THNAT_TEMP_MIN if THNAT_TEMP_MIN != -20.0 else THNAT_HARD_LO)
+    thnat_hi = _parse_thnat_temp_max(THNAT_TEMP_MAX if THNAT_TEMP_MAX != 150.0 else THNAT_HARD_HI)
+    if thnat_lo >= thnat_hi:
+        print(f"  ⚠ Cotas térmicas inválidas ([{thnat_lo:g}, {thnat_hi:g}] °C) — usando [-20, 150] °C")
+        thnat_lo, thnat_hi = -20.0, 150.0
 
     # Despike relativo consciente de clústeres + detector de impulso en anillo 3×3:
     # - Reemplaza anomalías frías (med - a > THNAT_DESPIKE_DEV).
@@ -1061,14 +1113,14 @@ def trim_thermal_native():
     #     1) sobresalen > THNAT_DESPIKE_DEV sobre TODOS sus 8 vecinos inmediatos
     #        (impulso puntual incluso junto a un techo caliente o en escena >= 40 °C),
     #     2) carecen de soporte relativo en vecindad 3×3 (< min_cluster_px píxeles
-    #        con a - med > 0.5 * THNAT_DESPIKE_DEV y a <= THNAT_HARD_HI), o
-    #     3) superan THNAT_HARD_HI.
+    #        con a - med > 0.5 * THNAT_DESPIKE_DEV y a <= thnat_hi), o
+    #     3) superan thnat_hi.
     a_fill = np.where(valid, a, np.nanmedian(a[valid]) if valid.any() else 0.0)
     med = ndimage.median_filter(a_fill, size=THNAT_DESPIKE_WIN)
     cold_anom = valid & ((med - a) > THNAT_DESPIKE_DEV)
     warm_anom = valid & ((a - med) > THNAT_DESPIKE_DEV)
     if warm_anom.any():
-        hot_support = valid & (a <= THNAT_HARD_HI) & ((a - med) > 0.5 * THNAT_DESPIKE_DEV)
+        hot_support = valid & (a <= thnat_hi) & ((a - med) > 0.5 * THNAT_DESPIKE_DEV)
         hot_neighbors = ndimage.convolve(
             hot_support.astype(np.uint8),
             np.ones((3, 3), dtype=np.uint8),
@@ -1084,7 +1136,7 @@ def trim_thermal_native():
             cval=float("-inf"),
         )
         is_impulse_warm = np.isfinite(ring_max) & ((a - ring_max) > THNAT_DESPIKE_DEV)
-        warm_spike = warm_anom & (is_impulse_warm | (hot_neighbors < min_cluster_px) | (a > THNAT_HARD_HI))
+        warm_spike = warm_anom & (is_impulse_warm | (hot_neighbors < min_cluster_px) | (a > thnat_hi))
         protected_hot = warm_anom & ~warm_spike
     else:
         protected_hot = np.zeros_like(valid, dtype=bool)
@@ -1097,10 +1149,9 @@ def trim_thermal_native():
     )
 
     # Cota física dura: valores fuera de rango plausible del sensor → nodata.
-    thnat_lo = _parse_thnat_temp_min(THNAT_TEMP_MIN if THNAT_TEMP_MIN != -20.0 else THNAT_HARD_LO)
-    extreme = valid & ((a < thnat_lo) | (a > THNAT_HARD_HI))
+    extreme = valid & ((a < thnat_lo) | (a > thnat_hi))
     valid = valid & ~extreme
-    print(f"  extremos físicos (fuera [{thnat_lo:.0f},{THNAT_HARD_HI:.0f}]°C): {int(extreme.sum()):,} px")
+    print(f"  extremos físicos (fuera [{thnat_lo:.0f},{thnat_hi:.0f}]°C): {int(extreme.sum()):,} px")
 
     hull_mode = _parse_trim_thermal_hull_mode("auto")
     recon_path = _thnat_recon_path()

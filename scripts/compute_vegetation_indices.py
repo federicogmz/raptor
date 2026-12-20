@@ -30,6 +30,38 @@ STRIP_ROWS = int(os.environ.get("RAPTOR_STRIP_ROWS", 1024))
 MS_PATH = "outputs/multispectral_orthomosaic.tif"
 OUT_DIR = "outputs/indices"
 
+
+def _parse_float_env(var_name: str, default: float) -> float:
+    raw = os.environ.get(var_name)
+    if raw is not None and raw.strip() != "":
+        try:
+            val = float(raw)
+            if np.isfinite(val):
+                return val
+        except ValueError:
+            pass
+        print(f"  ⚠ {var_name}={raw!r} inválido — usando {default!r}")
+    return default
+
+
+def _parse_ms_reflectance_bounds(default_min: float = 0.0, default_max: float = 2.0) -> tuple[float, float]:
+    fb_min, fb_max = (default_min, default_max) if (default_min >= 0.0 and default_min < default_max) else (0.0, 2.0)
+    lo = _parse_float_env("RAPTOR_MS_REFLECTANCE_MIN", fb_min)
+    hi = _parse_float_env("RAPTOR_MS_REFLECTANCE_MAX", fb_max)
+    if lo >= 0.0 and lo < hi:
+        return lo, hi
+    print(
+        f"  ⚠ Rango de reflectancia inválido RAPTOR_MS_REFLECTANCE_MIN={lo:g}, "
+        f"RAPTOR_MS_REFLECTANCE_MAX={hi:g} (se exige 0 <= min < max) "
+        f"— usando [{fb_min:g}, {fb_max:g}]"
+    )
+    return fb_min, fb_max
+
+
+# Cotas físicas de reflectancia para blindar índices incluso si el mosaico no pasó
+# por trim_multispectral(): reflectancias negativas o rellenos 2^32 → NaN.
+MS_REFLECTANCE_MIN, MS_REFLECTANCE_MAX = _parse_ms_reflectance_bounds(0.0, 2.0)
+
 # nombre_lógico → substrings que identifican la banda en GetDescription()
 # (RedEdge antes que Red: "red" es substring de "rededge")
 BAND_ALIASES = {
@@ -54,8 +86,11 @@ INDICES = {
 # una fuente menos de número "tanteado". Ver docstring de main() para la
 # justificación de por qué se agrega junto a NDVI/GNDVI/NDRE.
 def _msavi2(nir, red):
-    with np.errstate(invalid="ignore"):
-        return (2 * nir + 1 - np.sqrt(np.maximum((2 * nir + 1) ** 2 - 8 * (nir - red), 0))) / 2
+    nir64 = np.asarray(nir, dtype=np.float64)
+    red64 = np.asarray(red, dtype=np.float64)
+    with np.errstate(invalid="ignore", over="ignore"):
+        disc = (2.0 * nir64 + 1.0) ** 2 - 8.0 * (nir64 - red64)
+        return np.where(disc >= 0.0, (2.0 * nir64 + 1.0 - np.sqrt(np.maximum(disc, 0.0))) / 2.0, np.nan)
 
 
 def _find_band(ds, logical_name):
@@ -93,6 +128,7 @@ def main():
 
     os.makedirs(OUT_DIR, exist_ok=True)
     drv = gdal.GetDriverByName("GTiff")
+    refl_min, refl_max = _parse_ms_reflectance_bounds(MS_REFLECTANCE_MIN, MS_REFLECTANCE_MAX)
 
     def compute_and_write_index(name, a_idx, b_idx, is_msavi2=False):
         out_path = os.path.join(OUT_DIR, f"{name}.tif")
@@ -117,16 +153,29 @@ def main():
             a = band_a.ReadAsArray(0, yoff, W, num_rows).astype(np.float32)
             b = band_b.ReadAsArray(0, yoff, W, num_rows).astype(np.float32)
 
-            valid = np.isfinite(a) & np.isfinite(b) & (np.abs(a + b) > 1e-4)
+            valid = (
+                np.isfinite(a) & np.isfinite(b) & (a >= refl_min) & (b >= refl_min) & (a <= refl_max) & (b <= refl_max)
+            )
+            if is_msavi2:
+                valid &= (a + b) > 0.0
+            else:
+                valid &= (a + b) > 1e-4
             if alpha_band is not None:
-                footprint_strip = alpha_band.ReadAsArray(0, yoff, W, num_rows) > 0
-                valid &= footprint_strip
+                alpha_strip = alpha_band.ReadAsArray(0, yoff, W, num_rows).astype(np.float32)
+                valid &= np.isfinite(alpha_strip) & (alpha_strip > 0)
 
             with np.errstate(invalid="ignore", divide="ignore"):
                 if is_msavi2:
-                    idx_strip = np.where(valid, _msavi2(a, b), np.nan)
+                    raw = _msavi2(a, b)
+                    msavi_ok = valid & np.isfinite(raw) & (raw >= -1.0) & (raw <= 1.0)
+                    idx_strip = np.where(msavi_ok, raw, np.nan).astype(np.float32)
                 else:
-                    idx_strip = np.where(valid, (a - b) / (a + b), np.nan)
+                    a64 = a.astype(np.float64)
+                    b64 = b.astype(np.float64)
+                    ratio = np.where(valid, (a64 - b64) / (a64 + b64), np.nan)
+                    idx_strip = np.where(valid & np.isfinite(ratio), np.clip(ratio, -1.0, 1.0), np.nan).astype(
+                        np.float32
+                    )
 
             out_band.WriteArray(idx_strip, 0, yoff)
 

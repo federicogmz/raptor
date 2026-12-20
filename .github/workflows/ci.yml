@@ -44,7 +44,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gdal-bin proj-data python3-gdal python3-pyproj python3-numpy python3-scipy python3-pil \
-            python3-venv python3-pip
+            python3-venv python3-pip libimage-exiftool-perl
 
       - name: Set up virtual environment with system site packages
         run: |

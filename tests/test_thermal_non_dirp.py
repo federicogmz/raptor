@@ -1072,3 +1072,148 @@ def test_sanitize_staged_name_disambiguates_collisions(tmp_path, monkeypatch):
     ds_san = None
     assert v_orig == int(round((31.0 + 273.15) * 100))
     assert v_san == int(round((21.0 + 273.15) * 100))
+
+
+def test_prepare_dji_dirp_clamps_below_minus_40c_to_odm_floor_and_preserves_range(tmp_path, monkeypatch, capsys):
+    """Regresión Bug 2: en _prepare_dji_dirp(), píxeles < -40 °C (reflejo de
+    cielo despejado en techos metálicos, p.ej. -42.45 °C) deben clampearse al
+    piso ODM 23315 (-40.00 °C) para no violar `image.min() >= 23315` en
+    /code/opendm/thermal.py, preservando con precisión de 0.01 °C las
+    temperaturas válidas frías (-15.0 °C) y focos calientes (+114.03 °C)."""
+    src_dir = tmp_path / "src_dirp"
+    out_dir = tmp_path / "odm_out"
+    imgs_dir = out_dir / "images"
+    src_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    frame = np.full((32, 40), 25.0, dtype=np.float32)
+    frame[0, 0] = -42.45  # reflejo de cielo < -40 °C -> debe clampearse a 23315
+    frame[0, 1] = -45.00  # otro píxel < -40 °C -> también 23315
+    frame[0, 2] = np.nan  # no-finito -> mediana válida del frame (25.0 °C = 29815), nunca 23315
+    frame[0, 3] = np.inf  # no-finito -> mediana válida del frame (25.0 °C = 29815)
+    frame[1, 1] = -15.00  # frío LWIR válido -> 25815 exacto
+    frame[2, 2] = 114.03  # foco caliente real -> 38718 exacto
+
+    src_tif = src_dir / "DJI_0060_T.tif"
+    _make_radiometric_float_tif(src_tif, frame, with_focal=False, with_gps=True)
+
+    monkeypatch.setattr(prepare_thermal_native_odm, "DATA_THERMAL", str(tmp_path / "no_data"))
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src_dir))
+
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src_dir),
+        src_files=[str(src_tif)],
+        prev_meta={},
+        output_dir=str(out_dir),
+        images_dir=str(imgs_dir),
+        geo_txt=str(out_dir / "geo.txt"),
+        seed_path=str(out_dir / ".raptor_camera_seed.json"),
+        meta_path=str(out_dir / ".raptor_thermal_meta.json"),
+    )
+    out_log = capsys.readouterr().out
+    assert "clampeados al piso ODM 23315" in out_log
+
+    ds = gdal.Open(str(imgs_dir / "DJI_0060_T.tif"))
+    u16 = ds.GetRasterBand(1).ReadAsArray()
+    ds = None
+
+    assert u16.dtype == np.uint16
+    assert int(u16.min()) == prepare_thermal_native_odm.THERMAL_K100_MIN == 23315
+    assert int(u16[0, 0]) == 23315
+    assert int(u16[0, 1]) == 23315
+    assert int(u16[0, 2]) == 29815  # NaN rellenado con mediana 25.0 °C
+    assert int(u16[0, 3]) == 29815  # +inf rellenado con mediana 25.0 °C
+    # Conversión inversa exacta de ODM: (u16 - 27315) * 0.01
+    assert (int(u16[1, 1]) - 27315) * 0.01 == pytest.approx(-15.00, abs=1e-6)
+    assert (int(u16[2, 2]) - 27315) * 0.01 == pytest.approx(114.03, abs=1e-6)
+    assert (int(u16[10, 10]) - 27315) * 0.01 == pytest.approx(25.00, abs=1e-6)
+
+
+def test_prepare_dji_dirp_invalidates_legacy_cache_and_odm_ok(tmp_path, monkeypatch):
+    """Regresión Must fix: si images/ ya contiene un TIFF preexistente con
+    min=23070 (< 23315) y .raptor_thermal_meta.json legacy sin k100_floor (o
+    con source_signatures idénticas), _prepare_dji_dirp() debe re-codificarlo a
+    min >= 23315, guardar k100_floor=23315 e invalidar .raptor_odm_ok."""
+    src_dir = tmp_path / "src_dirp_legacy"
+    out_dir = tmp_path / "odm_out_legacy"
+    imgs_dir = out_dir / "images"
+    src_dir.mkdir(parents=True)
+    imgs_dir.mkdir(parents=True)
+
+    frame = np.full((32, 40), 25.0, dtype=np.float32)
+    frame[0, 0] = -42.45  # 23070 antes del fix -> debe clampearse a 23315
+    src_tif = src_dir / "DJI_0060_T.tif"
+    _make_radiometric_float_tif(src_tif, frame, with_focal=False, with_gps=True)
+
+    # Frame all-NaN adicional para validar fallback 20.0 °C (29315)
+    all_nan_tif = src_dir / "DJI_0061_T.tif"
+    _make_radiometric_float_tif(
+        all_nan_tif, np.full((32, 40), np.nan, dtype=np.float32), with_focal=False, with_gps=True
+    )
+
+    # Pre-pobla images/ con caché legacy contaminado (min=23070) + meta legacy sin k100_floor + .raptor_odm_ok
+    legacy_dst = imgs_dir / "DJI_0060_T.tif"
+    legacy_u16 = np.full((32, 40), 29815, dtype=np.uint16)
+    legacy_u16[0, 0] = 23070
+    ds_leg = gdal.GetDriverByName("GTiff").Create(str(legacy_dst), 40, 32, 1, gdal.GDT_UInt16)
+    ds_leg.GetRasterBand(1).WriteArray(legacy_u16)
+    ds_leg = None
+
+    meta_path = out_dir / ".raptor_thermal_meta.json"
+    sig_60 = prepare_thermal_native_odm._file_sig(str(src_tif))
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "backend": BACKEND_DJI_DIRP,
+                "source_signatures": {"DJI_0060_T.tif": sig_60},
+            }
+        ),
+        encoding="utf-8",
+    )
+    odm_ok = out_dir / ".raptor_odm_ok"
+    odm_ok.write_text("firma_previa\n", encoding="utf-8")
+
+    monkeypatch.setattr(prepare_thermal_native_odm, "DATA_THERMAL", str(tmp_path / "no_data"))
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src_dir))
+
+    prev_meta = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src_dir),
+        src_files=[str(src_tif), str(all_nan_tif)],
+        prev_meta=prev_meta,
+        output_dir=str(out_dir),
+        images_dir=str(imgs_dir),
+        geo_txt=str(out_dir / "geo.txt"),
+        seed_path=str(out_dir / ".raptor_camera_seed.json"),
+        meta_path=str(meta_path),
+    )
+
+    ds_new = gdal.Open(str(legacy_dst))
+    u16_new = ds_new.GetRasterBand(1).ReadAsArray()
+    ds_new = None
+    assert int(u16_new.min()) >= 23315
+    assert int(u16_new[0, 0]) == 23315
+
+    ds_nan = gdal.Open(str(imgs_dir / "DJI_0061_T.tif"))
+    u16_nan = ds_nan.GetRasterBand(1).ReadAsArray()
+    ds_nan = None
+    assert np.all(u16_nan == 29315)  # fallback 20.0 °C = 29315 cK
+
+    meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta_after["k100_floor"] == 23315
+    assert not odm_ok.exists(), ".raptor_odm_ok debe invalidarse tras re-codificar frames"
+
+    # Segunda corrida con firma y k100_floor vigentes: reutiliza dst sin invalidar .raptor_odm_ok
+    odm_ok.write_text("firma_actual\n", encoding="utf-8")
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src_dir),
+        src_files=[str(src_tif), str(all_nan_tif)],
+        prev_meta=meta_after,
+        output_dir=str(out_dir),
+        images_dir=str(imgs_dir),
+        geo_txt=str(out_dir / "geo.txt"),
+        seed_path=str(out_dir / ".raptor_camera_seed.json"),
+        meta_path=str(meta_path),
+    )
+    assert odm_ok.is_file(), ".raptor_odm_ok debe conservarse cuando nuevas == 0"
