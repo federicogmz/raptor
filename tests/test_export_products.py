@@ -193,6 +193,73 @@ class TestTermico:
         assert export_products._resample_alg(archivo, discreto) == esperado
 
 
+class TestMultiespectralExport:
+    def test_reproyectar_ms_5_bandas_con_huecos_nan_sin_contaminacion(self, mision, monkeypatch):
+        """Reproyectar a EPSG:9377 (COG, bilinear) un ortomosaico MS Float32
+        de 5 bandas con huecos interiores NaN / B5=0 no debe propagar NaN ni
+        introducir ringing negativo ni contaminar vecinos válidos, incluyendo
+        overviews reales del COG (>512 px)."""
+        _, destino = mision
+        h, w = 600, 600
+        valid = np.ones((h, w), dtype=bool)
+        valid[240:360, 240:360] = False  # hueco interior grande
+        valid[150, 150] = False  # hueco puntual 1 px
+        valid[:20, :] = False  # borde sin cobertura
+
+        esperados = [0.35, 0.15, 0.45, 0.85]
+        ds = gdal.GetDriverByName("GTiff").Create(
+            "outputs/multispectral_orthomosaic.tif",
+            w,
+            h,
+            5,
+            gdal.GDT_Float32,
+            ["COMPRESS=LZW", "TILED=YES"],
+        )
+        ds.SetGeoTransform(GT_UTM)
+        ds.SetProjection(_wkt(UTM18N))
+        for b, (nombre, val) in enumerate(zip(["Green", "Red", "RedEdge", "NIR"], esperados), start=1):
+            band = ds.GetRasterBand(b)
+            band.SetDescription(nombre)
+            band.SetNoDataValue(float("nan"))
+            band.WriteArray(np.where(valid, val, np.nan).astype(np.float32))
+        ab = ds.GetRasterBand(5)
+        ab.SetColorInterpretation(gdal.GCI_AlphaBand)
+        ab.WriteArray(np.where(valid, 255.0, 0.0).astype(np.float32))
+        ds = None
+
+        assert _exportar(destino, monkeypatch, EXPORT_PRODUCTS="multispectral", EXPORT_EPSG=str(MAGNA)) == 0
+
+        out = gdal.Open(f"{destino}/multispectral_orthomosaic.tif")
+        assert out.GetSpatialRef().GetAuthorityCode(None) == str(MAGNA)
+        assert out.RasterCount == 5
+        assert out.GetRasterBand(5).GetColorInterpretation() == gdal.GCI_AlphaBand
+        alpha_band = out.GetRasterBand(5)
+        alpha_out = alpha_band.ReadAsArray()
+        v = alpha_out > 0
+        assert v.any() and (~v).any(), "deben existir píxeles válidos y huecos transparentes"
+        assert alpha_band.GetOverviewCount() >= 1, "el COG multiespectral >512 px debe generar overviews"
+        alpha_ov = alpha_band.GetOverview(0).ReadAsArray()
+        v_ov = alpha_ov > 0
+        v_ov_full = alpha_ov >= 254.5
+        assert v_ov.any() and v_ov_full.any(), "el overview debe contener píxeles válidos"
+        for b, esp in enumerate(esperados, start=1):
+            band = out.GetRasterBand(b)
+            arr = band.ReadAsArray()
+            vals = arr[v]
+            assert np.isfinite(vals).all(), f"B{b}: NaN propagado dentro de alpha>0"
+            assert vals.min() >= 0.0 and vals.max() <= 2.0, f"B{b}: valores fuera de rango físico"
+            assert np.max(np.abs(vals - esp)) < 1e-5, f"B{b}: vecinos contaminados alrededor de huecos"
+            assert band.GetOverviewCount() >= 1, f"B{b}: falta overview en COG"
+            ov_arr = band.GetOverview(0).ReadAsArray()
+            ov_vals = ov_arr[v_ov]
+            assert np.isfinite(ov_vals).all(), f"B{b}: NaN en overview dentro de alpha>0"
+            assert ov_vals.min() >= 0.0 and ov_vals.max() <= 2.0, f"B{b}: ringing/fuera de rango en overview"
+            assert np.max(np.abs(ov_arr[v_ov_full] - esp)) < 1e-5, (
+                f"B{b}: overview opaco contaminado alrededor de huecos"
+            )
+        out = None
+
+
 class TestFormatos:
     @pytest.mark.parametrize("fmt,ext", [("geojson", ".geojson"), ("gpkg", ".gpkg"), ("shp", ".shp"), ("kml", ".kml")])
     def test_formatos_vectoriales(self, mision, monkeypatch, fmt, ext):

@@ -52,9 +52,10 @@ class TestFastOrthophotoTermico:
 
     def test_mantiene_la_calibracion_radiometrica(self):
         """fast-orthophoto acelera la fase densa, pero el render nativo con
-        calibración Kelvin→°C tiene que seguir ahí — es el ortomosaico en °C."""
+        calibración Kelvin→°C y sin seam-leveling global tiene que seguir ahí."""
         r = _args_termico(fast_ortho_thermal=1)
         assert "--radiometric-calibration camera" in r.stdout, r.stdout
+        assert "--texturing-skip-global-seam-leveling" in r.stdout, r.stdout
 
     def test_fast_ortho_termico_sigue_a_rgb_en_el_entrypoint(self):
         """FAST_ORTHOPHOTO_THERMAL se deriva del mismo preset que RGB — una

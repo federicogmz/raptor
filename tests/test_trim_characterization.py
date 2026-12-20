@@ -251,3 +251,110 @@ class TestCaracterizacion:
         ds = None
         mask = T._footprint_hull_mask(T.RGB_RECON, gt, W, H, proj)
         assert mask is not None and mask.any(), "las huellas de cámara tienen que caer sobre el raster"
+
+
+class TestSanitizacionMultiespectralYTermica:
+    def test_trim_multispectral_descarta_huecos_alpha0_2e32_y_ringing_fuera_de_rango(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        gt, W, H = extent_para(n_lado=4, paso_m=20.0, px=1.0, margen_m=20.0)
+        recon = reconstruccion(str(tmp_path / "opensfm" / "reconstruction.json"), n_lado=4)
+
+        ms = np.zeros((5, H, W), dtype=np.float32)
+        for b, val in enumerate([0.15, 0.25, 0.35, 0.45]):
+            ms[b] = val
+        ms[4] = 255.0
+
+        cy, cx = H // 2, W // 2
+        # 1. Hueco interior de ODM: alpha=0.0 pero bandas espectrales rellenas con 2^32 (sin etiqueta NoData)
+        ms[:4, cy - 4 : cy, cx - 4 : cx] = np.float32(4294967296.0)
+        ms[4, cy - 4 : cy, cx - 4 : cx] = 0.0
+        # 2. Ringing negativo de mvstex dentro de alpha=255
+        ms[1, cy + 2, cx + 2] = -0.02
+        # 3. Overflow no físico (> MS_REFLECTANCE_MAX) dentro de alpha=255
+        ms[3, cy + 3, cx + 3] = 2.5
+        ms[0, cy + 4, cx + 4] = np.float32(4294967296.0)
+        # 4. Reflejo especular válido (<= 2.0) dentro de alpha=255 -> debe conservarse
+        ms[2, cy + 5, cx + 5] = 1.25
+
+        # Sin NoData explícito (igual que odm_orthophoto.tif real)
+        ms_src = escribir_raster(
+            str(tmp_path / "ms_odm_raw.tif"),
+            ms,
+            gt,
+            alpha_last=True,
+            band_names=["Green", "Red", "RedEdge", "NIR", "alpha"],
+        )
+        ms_out = str(tmp_path / "out_ms.tif")
+        monkeypatch.setattr(T, "MS_ODM_SRC", ms_src)
+        monkeypatch.setattr(T, "MS_PATH", ms_out)
+        monkeypatch.setattr(T, "MS_RECON", recon)
+        monkeypatch.setattr(T, "HULL_MS_PATH", str(tmp_path / "hull_ms.geojson"))
+        monkeypatch.delenv("RAPTOR_MS_REFLECTANCE_MIN", raising=False)
+        monkeypatch.delenv("RAPTOR_MS_REFLECTANCE_MAX", raising=False)
+
+        T.trim_multispectral()
+        out_log = capsys.readouterr().out
+        assert "alpha<=0=" in out_log
+        assert "reflectancia fuera" in out_log
+
+        ds = gdal.Open(ms_out)
+        arr = ds.ReadAsArray()
+        nodatas = [ds.GetRasterBand(b + 1).GetNoDataValue() for b in range(4)]
+        ds = None
+
+        assert all(np.isnan(nd) for nd in nodatas)
+        # Hueco alpha=0 con 2^32 -> B5=0 y B1..B4=NaN
+        assert np.all(arr[4, cy - 4 : cy, cx - 4 : cx] == 0.0)
+        assert np.isnan(arr[:4, cy - 4 : cy, cx - 4 : cx]).all()
+        # Ringing negativo y overflows dentro de alpha=255 -> B5=0 y B1..B4=NaN
+        for py, px in ((cy + 2, cx + 2), (cy + 3, cx + 3), (cy + 4, cx + 4)):
+            assert arr[4, py, px] == 0.0
+            assert np.isnan(arr[:4, py, px]).all()
+        # Reflejo especular 1.25 y píxel normal sobreviven intactos
+        assert arr[4, cy + 5, cx + 5] == 255.0
+        assert arr[2, cy + 5, cx + 5] == pytest.approx(1.25, abs=1e-6)
+        valid = arr[4] > 0
+        assert valid.any()
+        for b in range(4):
+            vals = arr[b][valid]
+            assert np.isfinite(vals).all()
+            assert vals.min() >= 0.0 and vals.max() <= 2.0
+
+    def test_trim_thermal_native_respeta_raptor_thnat_temp_max(self, tmp_path, monkeypatch):
+        gt, W, H = extent_para(n_lado=4, paso_m=20.0, px=1.0, margen_m=20.0)
+        recon = reconstruccion(str(tmp_path / "opensfm" / "reconstruction.json"), n_lado=4)
+        cy, cx = H // 2, W // 2
+
+        temp = np.full((H, W), 25.0, dtype=np.float32)
+        temp[cy - 6 : cy + 6, cx - 6 : cx + 6] = 165.0
+        alpha = np.full((H, W), 255.0, dtype=np.float32)
+        th_src = escribir_raster(
+            str(tmp_path / "th_odm.tif"),
+            np.stack([temp, alpha]),
+            gt,
+            alpha_last=True,
+            nodata=float("nan"),
+        )
+        th_out = str(tmp_path / "out_th.tif")
+        monkeypatch.setattr(T, "THNAT_ODM_SRC", th_src)
+        monkeypatch.setattr(T, "TH_PATH", th_out)
+        monkeypatch.setattr(T, "THNAT_RECON", recon)
+        monkeypatch.setattr(T, "HULL_THERMAL_PATH", str(tmp_path / "hull_th.geojson"))
+        monkeypatch.delenv("RAPTOR_THNAT_TEMP_MIN", raising=False)
+        monkeypatch.delenv("RAPTOR_THNAT_TEMP_MAX", raising=False)
+
+        # Default (150 °C): 165 °C queda descartado
+        T.trim_thermal_native()
+        ds = gdal.Open(th_out)
+        arr_def = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+        assert np.isnan(arr_def[cy, cx])
+
+        # Override por env var (180 °C): 165 °C se conserva
+        monkeypatch.setenv("RAPTOR_THNAT_TEMP_MAX", "180.0")
+        T.trim_thermal_native()
+        ds = gdal.Open(th_out)
+        arr_hi = ds.GetRasterBand(1).ReadAsArray()
+        ds = None
+        assert arr_hi[cy, cx] == pytest.approx(165.0, abs=0.1)

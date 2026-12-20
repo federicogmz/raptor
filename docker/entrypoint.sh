@@ -1233,7 +1233,11 @@ print(f"{fq}\n{res_s}\n{mn_s}")
       if [[ -n "$_user_res" && "$_user_res" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ && "$_user_res" =~ [1-9] ]]; then
         ODM_RES_CM="$_user_res"
       fi
+      # --texturing-skip-global-seam-leveling: preserva la calibración absoluta
+      # en °C entre cuadros al texturizar la malla (mvs-texturing no normaliza
+      # ganancias/offsets de brillo entre costuras sobre datos radiométricos).
       echo "--feature-quality $FEAT_QUALITY --radiometric-calibration camera"\
+           "--texturing-skip-global-seam-leveling"\
            "--orthophoto-resolution $ODM_RES_CM --crop 0"\
            "--min-num-features $MIN_FEATURES --matcher-neighbors $MATCHER_NEIGHBORS"\
            "--pc-quality $PC_QUALITY --sfm-algorithm $SFM_ALGORITHM --skip-report"\

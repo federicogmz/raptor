@@ -82,6 +82,12 @@ from odm_staging import (  # noqa: E402
 _override = os.environ.get("MAX_CONCURRENCY")
 NPROCS = safe_concurrency(2, override=int(_override) if _override else None)
 
+# Cotas uint16 centi-Kelvin exigidas por ODM (/code/opendm/thermal.py:
+# image.min() >= 23315 para disparar la conversión Kelvin×100 → °C en ZH20T).
+# 23315 = -40.00 °C, 65535 = +382.20 °C.
+THERMAL_K100_MIN = 23315
+THERMAL_K100_MAX = 65535
+
 _ODM_ARTIFACT_DIRS = (
     "opensfm",
     "openmvs",
@@ -443,12 +449,15 @@ def _prepare_dji_dirp(
     prev_sigs = prev_meta.get("source_signatures") if prev_meta.get("backend") == BACKEND_DJI_DIRP else None
     if not isinstance(prev_sigs, dict):
         prev_sigs = {}
+    prev_k100_floor = prev_meta.get("k100_floor") if prev_meta.get("backend") == BACKEND_DJI_DIRP else None
     curr_sigs: dict[str, Optional[list[int]]] = {}
 
     # ── 1. Re-encodear Float32 °C → uint16 Kelvin×100 (CONGELADO) ──────────
     drv = gdal.GetDriverByName("GTiff")
     dst_files: list[str] = []
     nuevas = 0
+    clamped_px_total = 0
+    clamped_frames = 0
     w_img = 0
     h_img = 0
     for src in src_files:
@@ -456,7 +465,13 @@ def _prepare_dji_dirp(
         sig = _file_sig(src)
         curr_sigs[bname] = sig
         dst = os.path.join(images_dir, bname)
-        if os.path.exists(dst) and (not prev_sigs or prev_sigs.get(bname) == sig):
+        if (
+            os.path.exists(dst)
+            and bool(prev_sigs)
+            and prev_k100_floor == THERMAL_K100_MIN
+            and sig is not None
+            and prev_sigs.get(bname) == sig
+        ):
             try:
                 ds = gdal.Open(dst)
             except RuntimeError:
@@ -473,7 +488,17 @@ def _prepare_dji_dirp(
         a = ds.GetRasterBand(1).ReadAsArray()
         ds = None
         h_img, w_img = a.shape[:2]
-        k100 = np.round(np.clip((a + 273.15) * 100, 0, 65535)).astype(np.uint16)
+        af = a.astype(np.float64, copy=False)
+        finite_mask = np.isfinite(af)
+        if not finite_mask.all():
+            fill_c = float(np.median(af[finite_mask])) if finite_mask.any() else 20.0
+            af = np.where(finite_mask, af, fill_c)
+        raw_k100 = (af + 273.15) * 100.0
+        n_below = int((raw_k100 < THERMAL_K100_MIN).sum())
+        if n_below > 0:
+            clamped_px_total += n_below
+            clamped_frames += 1
+        k100 = np.round(np.clip(raw_k100, THERMAL_K100_MIN, THERMAL_K100_MAX)).astype(np.uint16)
         out = drv.Create(dst, k100.shape[1], k100.shape[0], 1, gdal.GDT_UInt16)
         out.GetRasterBand(1).WriteArray(k100)
         out = None
@@ -485,6 +510,18 @@ def _prepare_dji_dirp(
         f"  ✅ {nuevas} TIFF re-encodeados nuevos, {len(dst_files) - nuevas} ya existentes "
         f"reutilizados (°C → Kelvin×100 uint16)"
     )
+    if clamped_px_total > 0:
+        print(
+            f"  ⚠ {clamped_px_total:,} px en {clamped_frames} frame(s) < -40.0 °C "
+            f"clampeados al piso ODM {THERMAL_K100_MIN} (-40.00 °C) para preservar conversión radiométrica"
+        )
+    odm_ok_path = os.path.join(output_dir, ".raptor_odm_ok")
+    if nuevas > 0 and os.path.lexists(odm_ok_path):
+        try:
+            os.unlink(odm_ok_path)
+            print(f"  🧹 Invalidado {odm_ok_path} ({nuevas} frame(s) re-encodeados)")
+        except OSError:
+            pass
 
     # ── 2. EXIF/XMP: copiar GPS/gimbal de la fuente + forzar tags de banda ──
     print("  Etiquetando EXIF/XMP (GPS + Make=DJI/Model=ZH20T + Camera:BandName=LWIR) …")
@@ -560,6 +597,7 @@ def _prepare_dji_dirp(
         {
             "schema": 1,
             "backend": BACKEND_DJI_DIRP,
+            "k100_floor": THERMAL_K100_MIN,
             "image_count": len(dst_files),
             "gps_count": con_gps,
             "width": w_img,
@@ -773,7 +811,7 @@ def _encode_radiometric_tiff_to_k100(src: str) -> tuple[np.ndarray, np.ndarray]:
             )
         med_c = float(np.median(valid_vals))
         filled = np.where(nodata_mask, med_c, af)
-        k100 = np.round(np.clip((filled + 273.15) * 100.0, 23315, 65535)).astype(np.uint16)
+        k100 = np.round(np.clip((filled + 273.15) * 100.0, THERMAL_K100_MIN, THERMAL_K100_MAX)).astype(np.uint16)
         return k100, nodata_mask
 
     # Enteros (uint16 centi-Kelvin o deci-Kelvin)
@@ -789,7 +827,7 @@ def _encode_radiometric_tiff_to_k100(src: str) -> tuple[np.ndarray, np.ndarray]:
     else:
         scaled = ai
 
-    nodata_mask = raw_bad | (scaled < 23315) | (scaled > 65535)
+    nodata_mask = raw_bad | (scaled < THERMAL_K100_MIN) | (scaled > THERMAL_K100_MAX)
     valid_k100 = scaled[~nodata_mask]
     valid_frac = (valid_k100.size / ai.size) if ai.size > 0 else 0.0
     if valid_frac < 0.01:
@@ -798,9 +836,9 @@ def _encode_radiometric_tiff_to_k100(src: str) -> tuple[np.ndarray, np.ndarray]:
             f"solo {valid_frac * 100.0:.2f}% de píxeles válidos (< 1%; mediana cruda={raw_med:.1f})."
         )
     med_k100 = int(round(float(np.median(valid_k100))))
-    med_k100 = max(23315, min(65535, med_k100))
+    med_k100 = max(THERMAL_K100_MIN, min(THERMAL_K100_MAX, med_k100))
     filled_k100 = np.where(nodata_mask, med_k100, scaled)
-    k100 = np.clip(filled_k100, 23315, 65535).astype(np.uint16)
+    k100 = np.clip(filled_k100, THERMAL_K100_MIN, THERMAL_K100_MAX).astype(np.uint16)
     return k100, nodata_mask
 
 
