@@ -522,3 +522,136 @@ class TestFlightQualityAndParity:
         js_text = app_js.read_text(encoding="utf-8")
         assert f"'{ZENITH_RGB_STAGE}'" in js_text or f'"{ZENITH_RGB_STAGE}"' in js_text
         assert f"'{ZENITH_THERMAL_STAGE}'" in js_text or f'"{ZENITH_THERMAL_STAGE}"' in js_text
+
+
+class TestRunZenithPipelineCliPrecedence:
+    _THERMAL_VARS = ("THERMAL_EMISSIVITY", "THERMAL_HUMIDITY", "THERMAL_DISTANCE", "THERMAL_REFLECTION")
+
+    def _clear_env(self, monkeypatch):
+        for var in (
+            *self._THERMAL_VARS,
+            "SOURCE_DIR",
+            "OUTPUT_DIR",
+            "PROGRESS_FILE",
+            "EXTERNAL_DEM",
+            "FLAT_ELEVATION",
+            "EXPORT_EPSG",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_cli_arg_gana_sobre_env_y_env_gana_sobre_default(self, tmp_path, monkeypatch):
+        """Precedencia estricta en scripts/run_zenith_pipeline.py: CLI arg > env > default SIATA."""
+        import sys
+        import run_zenith_pipeline as rzp
+
+        captured = {}
+
+        def _fake_run_zenith_25d(**kwargs):
+            captured["raw"] = kwargs
+            captured["resolved"] = resolve_thermal_params(
+                kwargs["emissivity"],
+                kwargs["humidity"],
+                kwargs["distance"],
+                kwargs["reflection"],
+            )
+            return {"ok": True}
+
+        monkeypatch.setattr(rzp, "run_zenith_25d", _fake_run_zenith_25d)
+
+        # 1. CLI explícito sobreescribe variables de entorno
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("THERMAL_EMISSIVITY", "0.88")
+        monkeypatch.setenv("THERMAL_HUMIDITY", "70")
+        monkeypatch.setenv("THERMAL_DISTANCE", "10")
+        monkeypatch.setenv("THERMAL_REFLECTION", "30")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run_zenith_pipeline.py",
+                "--input",
+                str(tmp_path),
+                "--output",
+                str(tmp_path / "out"),
+                "--emissivity",
+                "0.92",
+                "--humidity",
+                "40",
+                "--distance",
+                "15",
+                "--reflection",
+                "22",
+            ],
+        )
+        rzp.main()
+        assert captured["resolved"] == {
+            "emissivity": 0.92,
+            "humidity": 40.0,
+            "distance": 15.0,
+            "reflection": 22.0,
+            "source": "custom",
+        }
+
+        # 2. Sin flags CLI, usa variables de entorno
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("THERMAL_EMISSIVITY", "0.95")
+        monkeypatch.setenv("THERMAL_HUMIDITY", "65")
+        monkeypatch.setenv("THERMAL_DISTANCE", "20")
+        monkeypatch.setenv("THERMAL_REFLECTION", "24")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["run_zenith_pipeline.py", "--input", str(tmp_path), "--output", str(tmp_path / "out")],
+        )
+        rzp.main()
+        assert captured["resolved"] == {
+            "emissivity": 0.95,
+            "humidity": 65.0,
+            "distance": 20.0,
+            "reflection": 24.0,
+            "source": "custom",
+        }
+
+        # 3. Sin flags CLI y env vacío/solo-espacios → default SIATA (source="default_siata")
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("THERMAL_EMISSIVITY", "   ")
+        monkeypatch.setenv("THERMAL_HUMIDITY", "")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["run_zenith_pipeline.py", "--input", str(tmp_path), "--output", str(tmp_path / "out")],
+        )
+        rzp.main()
+        assert captured["resolved"] == {
+            "emissivity": SIATA_EMISSIVITY,
+            "humidity": SIATA_HUMIDITY,
+            "distance": SIATA_DISTANCE,
+            "reflection": SIATA_REFLECTION,
+            "source": "default_siata",
+        }
+
+    def test_env_invalido_sale_con_codigo_1_y_mensaje_limpio(self, tmp_path, monkeypatch, capsys):
+        import sys
+        import run_zenith_pipeline as rzp
+
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("THERMAL_EMISSIVITY", "no_es_numero")
+
+        def _fake_run_zenith_25d(**kwargs):
+            resolve_thermal_params(
+                kwargs["emissivity"],
+                kwargs["humidity"],
+                kwargs["distance"],
+                kwargs["reflection"],
+            )
+
+        monkeypatch.setattr(rzp, "run_zenith_25d", _fake_run_zenith_25d)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["run_zenith_pipeline.py", "--input", str(tmp_path), "--output", str(tmp_path / "out")],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            rzp.main()
+        assert excinfo.value.code == 1
+        assert "Valor numérico inválido" in capsys.readouterr().err

@@ -850,6 +850,71 @@ done
 
 
 class TestRaptorCliThermalFlags:
+    _THERMAL_RADIOMETRIC_VARS = (
+        "THERMAL_EMISSIVITY",
+        "THERMAL_HUMIDITY",
+        "THERMAL_DISTANCE",
+        "THERMAL_REFLECTION",
+    )
+
+    @staticmethod
+    def _extract_env_pairs(argv: list[str]) -> list[tuple[str, str]]:
+        """Extrae pares ordenados (KEY, VAL) de tokens exactos `['-e', 'KEY=VAL']`."""
+        pairs: list[tuple[str, str]] = []
+        i = 0
+        while i < len(argv):
+            if argv[i] == "-e" and i + 1 < len(argv) and "=" in argv[i + 1]:
+                k, v = argv[i + 1].split("=", 1)
+                pairs.append((k, v))
+                i += 2
+            else:
+                i += 1
+        return pairs
+
+    def _run_raptor_with_fake_docker(
+        self,
+        tmp_path: Path,
+        cli_args: list[str],
+        extra_env: dict[str, str] | None = None,
+    ) -> list[list[str]]:
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir(exist_ok=True)
+        log_docker = tmp_path / "docker_calls.jsonl"
+        if log_docker.exists():
+            log_docker.unlink()
+        fake_docker = fake_bin / "docker"
+        fake_docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            'if len(sys.argv) > 1 and sys.argv[1] == "info":\n'
+            "    sys.exit(0)\n"
+            f'with open({str(log_docker)!r}, "a", encoding="utf-8") as fh:\n'
+            '    fh.write(json.dumps(sys.argv[1:]) + "\\n")\n',
+            encoding="utf-8",
+        )
+        fake_docker.chmod(0o755)
+
+        env = {k: v for k, v in os.environ.items() if k not in self._THERMAL_RADIOMETRIC_VARS}
+        env.update(
+            {
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "RAPTOR_SG_REEXEC": "1",
+                "NO_GPU": "1",
+            }
+        )
+        if extra_env:
+            env.update(extra_env)
+
+        r = subprocess.run(
+            ["bash", str(RAPTOR_CLI), *cli_args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        return [json.loads(line) for line in log_docker.read_text(encoding="utf-8").splitlines() if line.strip()]
+
     def test_help_documenta_mode_thermal_backend_y_res_cm(self):
         r = subprocess.run(
             ["bash", str(RAPTOR_CLI), "run", "--help"],
@@ -863,6 +928,10 @@ class TestRaptorCliThermalFlags:
         assert "flir_rjpeg_native" in r.stdout
         assert "radiometric_tiff" in r.stdout
         assert "--thermal-res-cm" in r.stdout
+        for var in self._THERMAL_RADIOMETRIC_VARS:
+            assert var in r.stdout
+        for default_txt in ("0.96", "15.0", "25.0", "19.0"):
+            assert default_txt in r.stdout
 
     @pytest.mark.parametrize(
         "extra_args,err_substr",
@@ -888,31 +957,9 @@ class TestRaptorCliThermalFlags:
         in_dir.mkdir()
         runs_dir = tmp_path / "runs"
 
-        fake_bin = tmp_path / "bin"
-        fake_bin.mkdir()
-        log_docker = tmp_path / "docker_calls.log"
-        fake_docker = fake_bin / "docker"
-        fake_docker.write_text(
-            "#!/usr/bin/env bash\n"
-            'if [[ "${1:-}" == "info" ]]; then exit 0; fi\n'
-            f'printf "%s\\n" "$*" >> "{log_docker}"\n'
-            "exit 0\n",
-            encoding="utf-8",
-        )
-        fake_docker.chmod(0o755)
-
-        env = {
-            **os.environ,
-            "PATH": f"{fake_bin}:{os.environ['PATH']}",
-            "RAPTOR_SG_REEXEC": "1",
-            "NO_GPU": "1",
-            "RAPTOR_THERMAL_NON_DIRP": "0",
-            "RAPTOR_THERMAL_NO_AUTOTUNE": "1",
-        }
-        r = subprocess.run(
+        calls = self._run_raptor_with_fake_docker(
+            tmp_path,
             [
-                "bash",
-                str(RAPTOR_CLI),
                 "run",
                 "--input",
                 str(in_dir),
@@ -926,21 +973,292 @@ class TestRaptorCliThermalFlags:
                 "14.5",
                 "--no-gpu",
             ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
+            extra_env={
+                "RAPTOR_THERMAL_NON_DIRP": "0",
+                "RAPTOR_THERMAL_NO_AUTOTUNE": "1",
+            },
         )
-        assert r.returncode == 0, r.stdout + r.stderr
-        calls = log_docker.read_text(encoding="utf-8").splitlines()
-        run_calls = [c for c in calls if c.endswith(" run")]
+        run_calls = [c for c in calls if c and c[-1] == "run"]
         assert len(run_calls) == 1, calls
-        rc = run_calls[0]
-        assert "MODE=thermal" in rc
-        assert "THERMAL_BACKEND=flir_rjpeg_native" in rc
-        assert "THERMAL_ORTHO_RES_CM=14.5" in rc
-        assert "RAPTOR_THERMAL_NON_DIRP=0" in rc
-        assert "RAPTOR_THERMAL_NO_AUTOTUNE=1" in rc
+        pairs = self._extract_env_pairs(run_calls[0])
+        assert ("MODE", "thermal") in pairs
+        assert ("THERMAL_BACKEND", "flir_rjpeg_native") in pairs
+        assert ("THERMAL_ORTHO_RES_CM", "14.5") in pairs
+        assert ("RAPTOR_THERMAL_NON_DIRP", "0") in pairs
+        assert ("RAPTOR_THERMAL_NO_AUTOTUNE", "1") in pairs
+
+    @pytest.mark.parametrize(
+        "thermal_env",
+        [
+            {
+                "THERMAL_EMISSIVITY": "0.95",
+                "THERMAL_HUMIDITY": "65",
+                "THERMAL_DISTANCE": "20",
+                "THERMAL_REFLECTION": "24",
+            },
+            # Valores borde: verifica reenvío literal del wrapper (la validación de rangos es SSOT en core/thermal_params.py).
+            {
+                "THERMAL_EMISSIVITY": "0",
+                "THERMAL_HUMIDITY": "0",
+                "THERMAL_DISTANCE": "0",
+                "THERMAL_REFLECTION": "-10",
+            },
+        ],
+    )
+    def test_propaga_thermal_radiometric_vars_cuando_definidas(self, tmp_path: Path, thermal_env: dict[str, str]):
+        in_dir = tmp_path / "vuelo"
+        in_dir.mkdir()
+        runs_dir = tmp_path / "runs"
+
+        calls = self._run_raptor_with_fake_docker(
+            tmp_path,
+            ["run", "--input", str(in_dir), "--runs", str(runs_dir), "--no-gpu"],
+            extra_env=thermal_env,
+        )
+        run_calls = [c for c in calls if c and c[-1] == "run"]
+        assert len(run_calls) == 1, calls
+        pairs = self._extract_env_pairs(run_calls[0])
+        for k, v in thermal_env.items():
+            assert (k, v) in pairs, pairs
+
+    def test_omite_thermal_radiometric_vars_cuando_no_definidas(self, tmp_path: Path):
+        in_dir = tmp_path / "vuelo"
+        in_dir.mkdir()
+        runs_dir = tmp_path / "runs"
+
+        calls = self._run_raptor_with_fake_docker(
+            tmp_path,
+            ["run", "--input", str(in_dir), "--runs", str(runs_dir), "--no-gpu"],
+        )
+        run_calls = [c for c in calls if c and c[-1] == "run"]
+        assert len(run_calls) == 1, calls
+        keys = {k for k, _ in self._extract_env_pairs(run_calls[0])}
+        assert keys.isdisjoint(self._THERMAL_RADIOMETRIC_VARS), keys
+
+    def test_omite_thermal_radiometric_vars_vacias_o_solo_espacios(self, tmp_path: Path):
+        in_dir = tmp_path / "vuelo"
+        in_dir.mkdir()
+        runs_dir = tmp_path / "runs"
+
+        calls = self._run_raptor_with_fake_docker(
+            tmp_path,
+            ["run", "--input", str(in_dir), "--runs", str(runs_dir), "--no-gpu"],
+            extra_env={
+                "THERMAL_EMISSIVITY": "",
+                "THERMAL_HUMIDITY": "   ",
+                "THERMAL_DISTANCE": "\t  ",
+                "THERMAL_REFLECTION": " \n ",
+            },
+        )
+        run_calls = [c for c in calls if c and c[-1] == "run"]
+        assert len(run_calls) == 1, calls
+        keys = {k for k, _ in self._extract_env_pairs(run_calls[0])}
+        assert keys.isdisjoint(self._THERMAL_RADIOMETRIC_VARS), keys
+
+    def test_propaga_subconjunto_parcial_thermal_radiometric_vars(self, tmp_path: Path):
+        in_dir = tmp_path / "vuelo"
+        in_dir.mkdir()
+        runs_dir = tmp_path / "runs"
+
+        calls = self._run_raptor_with_fake_docker(
+            tmp_path,
+            ["run", "--input", str(in_dir), "--runs", str(runs_dir), "--no-gpu"],
+            extra_env={
+                "THERMAL_EMISSIVITY": "0.95",
+                "THERMAL_HUMIDITY": "",
+                "THERMAL_REFLECTION": "-10",
+            },
+        )
+        run_calls = [c for c in calls if c and c[-1] == "run"]
+        assert len(run_calls) == 1, calls
+        thermal_pairs = [
+            (k, v) for k, v in self._extract_env_pairs(run_calls[0]) if k in self._THERMAL_RADIOMETRIC_VARS
+        ]
+        assert thermal_pairs == [
+            ("THERMAL_EMISSIVITY", "0.95"),
+            ("THERMAL_REFLECTION", "-10"),
+        ]
+
+    def test_webapp_fg_propaga_thermal_vars_y_respeta_precedencia_flag_env(self, tmp_path: Path):
+        runs_dir = tmp_path / "runs"
+
+        # 1. Definidas -> propagadas a docker run ... webapp
+        urban_env = {
+            "THERMAL_EMISSIVITY": "0.95",
+            "THERMAL_HUMIDITY": "65",
+            "THERMAL_DISTANCE": "20",
+            "THERMAL_REFLECTION": "24",
+        }
+        calls_set = self._run_raptor_with_fake_docker(
+            tmp_path,
+            ["webapp", "--fg", "--runs", str(runs_dir), "--no-gpu"],
+            extra_env=urban_env,
+        )
+        web_calls = [c for c in calls_set if c and c[-1] == "webapp"]
+        assert len(web_calls) == 1, calls_set
+        pairs_set = self._extract_env_pairs(web_calls[0])
+        for k, v in urban_env.items():
+            assert (k, v) in pairs_set, pairs_set
+
+        # 2. No definidas o vacías/solo espacios -> omitidas
+        for env_case in (
+            None,
+            {"THERMAL_EMISSIVITY": "", "THERMAL_HUMIDITY": "   ", "THERMAL_DISTANCE": "\t", "THERMAL_REFLECTION": ""},
+        ):
+            calls_empty = self._run_raptor_with_fake_docker(
+                tmp_path,
+                ["webapp", "--fg", "--runs", str(runs_dir), "--no-gpu"],
+                extra_env=env_case,
+            )
+            web_empty = [c for c in calls_empty if c and c[-1] == "webapp"]
+            assert len(web_empty) == 1, calls_empty
+            keys_empty = {k for k, _ in self._extract_env_pairs(web_empty[0])}
+            assert keys_empty.isdisjoint(self._THERMAL_RADIOMETRIC_VARS), keys_empty
+
+        # 3. --env explícito va DESPUÉS del passthrough para que gane en docker run
+        calls_override = self._run_raptor_with_fake_docker(
+            tmp_path,
+            [
+                "webapp",
+                "--fg",
+                "--runs",
+                str(runs_dir),
+                "--no-gpu",
+                "--env",
+                "THERMAL_EMISSIVITY=0.90",
+            ],
+            extra_env={"THERMAL_EMISSIVITY": "0.95"},
+        )
+        web_ovr = [c for c in calls_override if c and c[-1] == "webapp"]
+        assert len(web_ovr) == 1, calls_override
+        em_values = [v for k, v in self._extract_env_pairs(web_ovr[0]) if k == "THERMAL_EMISSIVITY"]
+        assert em_values == ["0.95", "0.90"]
+
+    def test_puente_raptor_run_a_convert_thermal_tiff_y_resolve_thermal_params(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from core.thermal_params import (
+            SIATA_DISTANCE,
+            SIATA_EMISSIVITY,
+            SIATA_HUMIDITY,
+            SIATA_REFLECTION,
+            resolve_thermal_params,
+        )
+
+        in_dir = tmp_path / "vuelo_dji"
+        in_dir.mkdir()
+        _write_minimal_jpeg(in_dir / "DJI_0001_T.JPG", w=640, h=512)
+        runs_dir = tmp_path / "runs"
+
+        def _capture_thermal_env(extra_env: dict[str, str] | None) -> dict[str, str]:
+            calls = self._run_raptor_with_fake_docker(
+                tmp_path,
+                ["run", "--input", str(in_dir), "--runs", str(runs_dir), "--no-gpu"],
+                extra_env=extra_env,
+            )
+            run_calls = [c for c in calls if c and c[-1] == "run"]
+            assert len(run_calls) == 1, calls
+            return {k: v for k, v in self._extract_env_pairs(run_calls[0]) if k in self._THERMAL_RADIOMETRIC_VARS}
+
+        def _apply_isolated_thermal_env(captured: dict[str, str]) -> None:
+            for k in self._THERMAL_RADIOMETRIC_VARS:
+                monkeypatch.delenv(k, raising=False)
+            for k, v in captured.items():
+                monkeypatch.setenv(k, v)
+
+        # (1) Variables urbanas capturadas desde `raptor run` → resolve_thermal_params + overrides explícitos
+        urban_captured = _capture_thermal_env(
+            {
+                "THERMAL_EMISSIVITY": "0.95",
+                "THERMAL_HUMIDITY": "65",
+                "THERMAL_DISTANCE": "20",
+                "THERMAL_REFLECTION": "24",
+            }
+        )
+        assert urban_captured == {
+            "THERMAL_EMISSIVITY": "0.95",
+            "THERMAL_HUMIDITY": "65",
+            "THERMAL_DISTANCE": "20",
+            "THERMAL_REFLECTION": "24",
+        }
+        _apply_isolated_thermal_env(urban_captured)
+
+        resolved_urban = resolve_thermal_params()
+        assert resolved_urban == {
+            "emissivity": 0.95,
+            "humidity": 65.0,
+            "distance": 20.0,
+            "reflection": 24.0,
+            "source": "custom",
+        }
+
+        # Overrides explícitos siguen ganando sobre las variables propagadas
+        resolved_override = resolve_thermal_params(emissivity=0.92, reflection=-10.0)
+        assert resolved_override == {
+            "emissivity": 0.92,
+            "humidity": 65.0,
+            "distance": 20.0,
+            "reflection": -10.0,
+            "source": "custom",
+        }
+
+        # (2) Puente real hacia scripts/convert_thermal_tiff.py:main()
+        pytest.importorskip("osgeo")
+        import convert_thermal_tiff as ctt
+
+        fake_irp = tmp_path / "fake_dji_irp"
+        fake_irp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_irp.chmod(0o755)
+        monkeypatch.setattr(ctt, "DJI_IRP", str(fake_irp))
+        monkeypatch.setattr(ctt, "_jpeg_size", lambda _path: (640, 512))
+        monkeypatch.delenv("THERMAL_BACKEND", raising=False)
+
+        captured_calls: list[tuple[float, float, float, float]] = []
+
+        def _spy_convert_one(src_jpg, dst_tif, emissivity=None, humidity=None, distance=None, reflection=None):
+            captured_calls.append((emissivity, humidity, distance, reflection))
+            return True
+
+        monkeypatch.setattr(ctt, "convert_one", _spy_convert_one)
+
+        # (2a) Flujo urbano propagado desde `raptor run` → convert_one recibe exactos (0.95, 65.0, 20.0, 24.0)
+        dst_urban = tmp_path / "out_urban"
+        monkeypatch.setattr("sys.argv", ["convert_thermal_tiff.py", str(in_dir), str(dst_urban)])
+        ctt.main()
+        assert captured_calls == [(0.95, 65.0, 20.0, 24.0)]
+        sidecar_urban = json.loads((dst_urban / "thermal_params.json").read_text(encoding="utf-8"))
+        assert sidecar_urban["emissivity"] == 0.95
+        assert sidecar_urban["humidity_requested_pct"] == 65.0
+        assert sidecar_urban["distance_m"] == 20.0
+        assert sidecar_urban["reflection_c"] == 24.0
+        assert sidecar_urban["parameter_source"] == "custom"
+
+        # (2b) Flujo sin definir y con solo espacios en `raptor run` → convert_one recibe defaults SIATA
+        for idx, env_case in enumerate(
+            (
+                None,
+                {
+                    "THERMAL_EMISSIVITY": "",
+                    "THERMAL_HUMIDITY": "   ",
+                    "THERMAL_DISTANCE": "\t",
+                    "THERMAL_REFLECTION": " ",
+                },
+            )
+        ):
+            empty_captured = _capture_thermal_env(env_case)
+            assert empty_captured == {}
+            _apply_isolated_thermal_env(empty_captured)
+            captured_calls.clear()
+            dst_default = tmp_path / f"out_default_{idx}"
+            monkeypatch.setattr("sys.argv", ["convert_thermal_tiff.py", str(in_dir), str(dst_default)])
+            ctt.main()
+            assert captured_calls == [(SIATA_EMISSIVITY, SIATA_HUMIDITY, SIATA_DISTANCE, SIATA_REFLECTION)]
+            sidecar_def = json.loads((dst_default / "thermal_params.json").read_text(encoding="utf-8"))
+            assert sidecar_def["emissivity"] == SIATA_EMISSIVITY
+            assert sidecar_def["humidity_requested_pct"] == SIATA_HUMIDITY
+            assert sidecar_def["distance_m"] == SIATA_DISTANCE
+            assert sidecar_def["reflection_c"] == SIATA_REFLECTION
+            assert sidecar_def["parameter_source"] == "default_siata"
 
 
 # ── 5. Regresiones E2E entrypoint.sh (conteo de tiles y barrera flight-quality) ──
