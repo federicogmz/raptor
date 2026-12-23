@@ -116,6 +116,30 @@ _ODM_ARTIFACT_FILES = (
     ".raptor_src_exif.exif_cache.json",
 )
 
+# Artefactos generados por ODM / run_odm() que docker/entrypoint.sh purga al
+# detectar .raptor_purgado (+ .raptor_odm_ok). Excluye archivos propios escritos
+# por este script (images/, geo.txt, .raptor_camera_seed.json,
+# .raptor_thermal_meta.json, .raptor_src_exif.exif_cache.json).
+_ODM_RUN_ARTIFACTS = (
+    ".raptor_odm_ok",
+    ".raptor_camseed_used",
+    ".raptor_images.json.bak",
+    "images.json",
+    "img_list.txt",
+    "cameras.json",
+    "opensfm",
+    "openmvs",
+    "odm_filterpoints",
+    "odm_meshing",
+    "odm_texturing",
+    "odm_texturing_25d",
+    "odm_georeferencing",
+    "odm_orthophoto",
+    "odm_dem",
+    "odm_report",
+    "entwine_pointcloud",
+)
+
 
 def _list_tiffs(directory: str) -> list[str]:
     if not os.path.isdir(directory):
@@ -228,6 +252,53 @@ def _purgar_estado_odm(output_dir: str, images_dir: str, geo_txt: str, motivo: s
         pass
 
 
+def _has_prev_odm_artifacts(output_dir: str) -> bool:
+    if not os.path.isdir(output_dir):
+        return False
+    return any(os.path.lexists(os.path.join(output_dir, name)) for name in _ODM_RUN_ARTIFACTS)
+
+
+def _marcar_reconstruccion_odm_invalida(
+    output_dir: str,
+    nuevas: int,
+    accion: str = "re-encodeados",
+    eliminadas: int = 0,
+) -> None:
+    """Invalida estado previo de ODM cuando se re-codifican, actualizan o eliminan frames.
+
+    Elimina ``.raptor_odm_ok`` (si existe) y crea ``.raptor_purgado`` cuando hay
+    artefactos previos de ODM en ``output_dir``, forzando a ``run_odm`` en
+    ``docker/entrypoint.sh`` a purgar ``opensfm/``, ``odm_texturing/``,
+    ``odm_orthophoto/``, etc. en lugar de reanudar sobre ``undistorted/`` antiguo.
+    """
+    if (nuevas <= 0 and eliminadas <= 0) or not _has_prev_odm_artifacts(output_dir):
+        return
+
+    odm_ok_path = os.path.join(output_dir, ".raptor_odm_ok")
+    purgado_path = os.path.join(output_dir, ".raptor_purgado")
+    unlinked_ok = False
+    try:
+        os.unlink(odm_ok_path)
+        unlinked_ok = True
+    except FileNotFoundError:
+        pass
+
+    with open(purgado_path, "w", encoding="utf-8"):
+        pass
+
+    cambios: list[str] = []
+    if nuevas > 0:
+        cambios.append(f"{nuevas} frame(s) {accion}")
+    if eliminadas > 0:
+        cambios.append(f"{eliminadas} frame(s) eliminados")
+    detalle = ", ".join(cambios)
+
+    if unlinked_ok:
+        print(f"  🧹 Invalidado {odm_ok_path} y marcado {purgado_path} ({detalle}; ODM purgará artefactos previos)")
+    else:
+        print(f"  🧹 Marcado {purgado_path} ({detalle} con artefactos ODM previos; ODM purgará antes de reanudar)")
+
+
 def _verificar_y_purgar_cambio_backend(
     backend: str,
     prev_meta: dict,
@@ -256,23 +327,30 @@ def _verificar_y_purgar_cambio_backend(
     return False
 
 
-def _limpiar_obsoletos_images(images_dir: str, active_filenames: set[str]) -> None:
+def _limpiar_obsoletos_images(images_dir: str, active_filenames: set[str]) -> int:
     if not os.path.isdir(images_dir):
-        return
-    obsoletos = []
+        return 0
+    obsoletos: list[tuple[str, bool]] = []
     for fname in os.listdir(images_dir):
         if fname in active_filenames:
             continue
         low = fname.lower()
-        if fname.startswith(".tmp_") or low.endswith((".tif", ".tiff", ".jpg", ".jpeg", "_mask.png", ".aux.xml")):
-            obsoletos.append(os.path.join(images_dir, fname))
+        is_image_or_mask = not fname.startswith(".tmp_") and low.endswith(
+            (".tif", ".tiff", ".jpg", ".jpeg", "_mask.png")
+        )
+        if is_image_or_mask or fname.startswith(".tmp_") or low.endswith(".aux.xml"):
+            obsoletos.append((os.path.join(images_dir, fname), is_image_or_mask))
+    eliminadas = 0
     if obsoletos:
         print(f"🧹 Limpiando {len(obsoletos)} archivos obsoletos en {images_dir} …")
-        for fpath in obsoletos:
+        for fpath, count_as_image in obsoletos:
             try:
                 os.remove(fpath)
+                if count_as_image:
+                    eliminadas += 1
             except OSError:
                 pass
+    return eliminadas
 
 
 def _write_mask_png(mask_path: str, mask_u8: np.ndarray) -> None:
@@ -444,7 +522,7 @@ def _prepare_dji_dirp(
 ) -> None:
     os.makedirs(images_dir, exist_ok=True)
     active_names = {os.path.basename(f) for f in src_files}
-    _limpiar_obsoletos_images(images_dir, active_names)
+    eliminadas = _limpiar_obsoletos_images(images_dir, active_names)
 
     prev_sigs = prev_meta.get("source_signatures") if prev_meta.get("backend") == BACKEND_DJI_DIRP else None
     if not isinstance(prev_sigs, dict):
@@ -456,6 +534,9 @@ def _prepare_dji_dirp(
     drv = gdal.GetDriverByName("GTiff")
     dst_files: list[str] = []
     nuevas = 0
+    nonfinite_px_total = 0
+    nonfinite_frames = 0
+    all_nonfinite_frames = 0
     clamped_px_total = 0
     clamped_frames = 0
     w_img = 0
@@ -491,7 +572,13 @@ def _prepare_dji_dirp(
         af = a.astype(np.float64, copy=False)
         finite_mask = np.isfinite(af)
         if not finite_mask.all():
-            fill_c = float(np.median(af[finite_mask])) if finite_mask.any() else 20.0
+            nonfinite_px_total += int((~finite_mask).sum())
+            nonfinite_frames += 1
+            if finite_mask.any():
+                fill_c = float(np.median(af[finite_mask]))
+            else:
+                fill_c = 20.0
+                all_nonfinite_frames += 1
             af = np.where(finite_mask, af, fill_c)
         raw_k100 = (af + 273.15) * 100.0
         n_below = int((raw_k100 < THERMAL_K100_MIN).sum())
@@ -510,18 +597,22 @@ def _prepare_dji_dirp(
         f"  ✅ {nuevas} TIFF re-encodeados nuevos, {len(dst_files) - nuevas} ya existentes "
         f"reutilizados (°C → Kelvin×100 uint16)"
     )
+    if nonfinite_px_total > 0:
+        fallback_note = (
+            f" ({all_nonfinite_frames} frame(s) 100% no-finitos con fallback 20.0 °C)"
+            if all_nonfinite_frames > 0
+            else ""
+        )
+        print(
+            f"  ⚠ {nonfinite_px_total:,} px no-finitos (NaN/±inf) en {nonfinite_frames} frame(s) "
+            f"rellenados con la mediana del frame{fallback_note}"
+        )
     if clamped_px_total > 0:
         print(
             f"  ⚠ {clamped_px_total:,} px en {clamped_frames} frame(s) < -40.0 °C "
             f"clampeados al piso ODM {THERMAL_K100_MIN} (-40.00 °C) para preservar conversión radiométrica"
         )
-    odm_ok_path = os.path.join(output_dir, ".raptor_odm_ok")
-    if nuevas > 0 and os.path.lexists(odm_ok_path):
-        try:
-            os.unlink(odm_ok_path)
-            print(f"  🧹 Invalidado {odm_ok_path} ({nuevas} frame(s) re-encodeados)")
-        except OSError:
-            pass
+    _marcar_reconstruccion_odm_invalida(output_dir, nuevas, eliminadas=eliminadas)
 
     # ── 2. EXIF/XMP: copiar GPS/gimbal de la fuente + forzar tags de banda ──
     print("  Etiquetando EXIF/XMP (GPS + Make=DJI/Model=ZH20T + Camera:BandName=LWIR) …")
@@ -641,7 +732,7 @@ def _prepare_flir_rjpeg(
 
     os.makedirs(images_dir, exist_ok=True)
     active_names = {os.path.basename(f) for f in src_files}
-    _limpiar_obsoletos_images(images_dir, active_names)
+    eliminadas = _limpiar_obsoletos_images(images_dir, active_names)
 
     src_cache = os.path.join(output_dir, ".raptor_src_exif")
     registros_src, _ = recolectar_exif(src_files, src_cache, NPROCS, etiqueta="fuentes FLIR R-JPEG")
@@ -716,6 +807,12 @@ def _prepare_flir_rjpeg(
     print(
         f"  ✅ FLIR R-JPEG preparados: {enlazadas} enlazados (ya tenían LWIR), "
         f"{copiadas} copiados+etiquetados, {reusadas} reutilizados"
+    )
+    _marcar_reconstruccion_odm_invalida(
+        output_dir,
+        enlazadas + copiadas,
+        accion="actualizados",
+        eliminadas=eliminadas,
     )
 
     print("  Generando geo.txt …")
@@ -967,12 +1064,13 @@ def _prepare_radiometric_tiff(
 
     dst_files.sort(key=os.path.basename)
     registros_src_mapped.sort(key=lambda item: item[0])
-    _limpiar_obsoletos_images(images_dir, active_files)
+    eliminadas = _limpiar_obsoletos_images(images_dir, active_files)
 
     print(
         f"  ✅ {nuevas} TIFF radiométricos normalizados nuevos, {len(dst_files) - nuevas} reutilizados "
         f"(máscaras nodata: {mascaras})"
     )
+    _marcar_reconstruccion_odm_invalida(output_dir, nuevas, eliminadas=eliminadas)
 
     # Etiquetar EXIF/XMP NUNCA copiando FocalLength crudo (Must fix #3)
     print("  Etiquetando EXIF/XMP (Make=DJI/Model=ZH20T + BandName=LWIR, sin FocalLength crudo) …")
