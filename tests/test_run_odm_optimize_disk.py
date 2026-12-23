@@ -8,8 +8,11 @@ con ``_odm_invocar`` stubbeado que registra las llamadas y simula artefactos ODM
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 ENTRYPOINT = REPO / "docker" / "entrypoint.sh"
@@ -47,6 +50,60 @@ def _cargar_funciones_disk() -> str:
         _extraer_funcion(txt, "_purgar_intermedios_odm"),
     ]
     return "\n\n".join(partes)
+
+
+def _bloque_despacho() -> str:
+    """Extrae el bloque real de despacho/reintentos de ``docker/entrypoint.sh``."""
+    src = ENTRYPOINT.read_text(encoding="utf-8")
+    ini = src.index("_odm_mp() {")
+    fin = src.index('[[ "$DO_TRIM" -eq 1 ]] && pipeline_progress_done "Reconstrucción y recortes listos"', ini)
+    return src[ini:fin]
+
+
+def _correr_despacho_real(tmp_path: Path, body_extra: str, env_extra: dict[str, str] | None = None):
+    """Ejecuta el bucle real de reintentos de ``docker/entrypoint.sh`` con ``run_odm`` real."""
+    funciones = _cargar_funciones_disk()
+    despacho = _bloque_despacho()
+    script = tmp_path / "run_despacho.sh"
+    script.write_text(
+        f"""#!/usr/bin/env bash
+set -uo pipefail
+cd "{tmp_path}"
+SKIP_ODM=0
+DO_TRIM=0
+PRESET=estandar; PRESET_NOMBRE=estandar; PRESET_TITULO=Estándar
+PC_QUALITY=medium; FEAT_QUALITY=high; ODM_RES_CM=4; MIN_FEATURES=8000
+SFM_ALGORITHM=incremental; MATCHER_NEIGHBORS=8
+HYBRID_BA=1; HYBRID_BA_FLAG=(--use-hybrid-bundle-adjustment)
+FAST_ORTHOPHOTO_RGB=0
+PREP_SPLIT=4
+RUN_RGB=1; RUN_THERMAL=0; RUN_MULTISPECTRAL=0; DO_DBAND=0
+DO_THERMAL=0; DO_MS=0
+nproc() {{ echo 20; }}
+publish_partial() {{ :; }}
+make() {{ :; }}
+python3() {{
+  if [[ "$1" == "scripts/hardware.py" ]]; then
+    printf '1\\n4\\n8\\n'
+    return 0
+  fi
+  if [[ "$1" == scripts/export_* ]]; then
+    return 0
+  fi
+  command python3 "$@"
+}}
+{funciones}
+{body_extra}
+{despacho}
+_wait_sensor rgb
+echo "SENSOR_RGB_STATUS=$(cat "$(_sensor_status_file rgb)" 2>/dev/null || echo missing)"
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=30)
 
 
 def _preparar_proyecto(tmp_path: Path, name: str = "rgb_odm", n_imgs: int = 2) -> Path:
@@ -682,3 +739,298 @@ run_odm dband dband_odm 4 2 --fast-orthophoto
             env_extra={"RAPTOR_OPTIMIZE_DISK": "0"},
         )
         assert r_noopt.returncode == 0, r_noopt.stdout + r_noopt.stderr
+
+    @pytest.mark.parametrize("opt_disk", ["1", "0"])
+    def test_force_odm_purga_corrida_interrumpida_con_y_sin_optimize_disk(self, tmp_path, opt_disk):
+        proj = _preparar_proyecto(tmp_path)
+        # Corrida interrumpida previa: sin .raptor_odm_ok, sin .raptor_purgado y sin cambio de camseed
+        (proj / "opensfm").mkdir(parents=True)
+        (proj / "opensfm" / "reconstruction.json").write_text("STALE_RECON", encoding="utf-8")
+        (proj / "opensfm" / "stale_marker.txt").write_text("stale", encoding="utf-8")
+        (proj / "odm_texturing").mkdir(parents=True)
+        (proj / "odm_texturing" / "stale_tex.obj").write_text("stale", encoding="utf-8")
+        (proj / "images.json").write_text("STALE_IMAGES_JSON", encoding="utf-8")
+
+        stub = (
+            STUB_INVOCAR_COMPLETO
+            + r"""
+_orig_odm_invocar="$(declare -f _odm_invocar)"
+eval "${_orig_odm_invocar/_odm_invocar/_odm_base}"
+_odm_invocar() {
+  local p="processing/$1"
+  local resume="$5"
+  if [[ "$resume" == "" ]]; then
+    [[ ! -e "$p/opensfm" ]] || { echo "STALE_OPENSFM" >&2; return 81; }
+    [[ ! -e "$p/odm_texturing" ]] || { echo "STALE_TEXTURING" >&2; return 82; }
+    [[ ! -e "$p/images.json" ]] || { echo "STALE_IMAGES_JSON" >&2; return 83; }
+    [[ ! -e "$p/.raptor_purgado" ]] || { echo "PURGADO_NOT_REMOVED" >&2; return 84; }
+    [[ -f "$p/images/DJI_0001.JPG" ]] || { echo "IMAGES_LOST" >&2; return 85; }
+    [[ -f "$p/geo.txt" ]] || { echo "GEO_LOST" >&2; return 86; }
+  fi
+  _odm_base "$@"
+}
+"""
+        )
+        r = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb rgb_odm 8 4 --dsm\n",
+            env_extra={"RAPTOR_FORCE_ODM": "1", "RAPTOR_OPTIMIZE_DISK": opt_disk},
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert len((tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()) == 2
+        assert not (proj / ".raptor_purgado").exists()
+        assert not (proj / "opensfm" / "stale_marker.txt").exists()
+        assert not (proj / "odm_texturing" / "stale_tex.obj").exists()
+        assert "STALE_IMAGES_JSON" not in (proj / "images.json").read_text(encoding="utf-8")
+        assert (proj / ".raptor_odm_ok").is_file() is (opt_disk == "1")
+
+        # Corrida limpia sin proj_dir previo + RAPTOR_FORCE_ODM=1 no debe fallar en touch antes de mkdir -p
+        r_fresh = _correr_bash(
+            tmp_path,
+            STUB_INVOCAR_COMPLETO + "\nrun_odm fresh fresh_odm 4 2 --fast-orthophoto\n",
+            env_extra={"RAPTOR_FORCE_ODM": "1", "RAPTOR_OPTIMIZE_DISK": opt_disk},
+        )
+        assert r_fresh.returncode == 0, r_fresh.stdout + r_fresh.stderr
+        assert not (tmp_path / "processing" / "fresh_odm" / ".raptor_purgado").exists()
+
+    @pytest.mark.parametrize("trigger", ["ok_marker", "force_odm"])
+    def test_purga_crash_safe_preserva_raptor_purgado_y_completa_en_siguiente_corrida(self, tmp_path, trigger):
+        proj = _preparar_proyecto(tmp_path)
+        (proj / "opensfm").mkdir(parents=True)
+        (proj / "opensfm" / "stale_marker.txt").write_text("stale", encoding="utf-8")
+        (proj / "odm_texturing").mkdir(parents=True)
+        (proj / "odm_texturing" / "stale_tex.obj").write_text("stale", encoding="utf-8")
+        (proj / "images.json").write_text("STALE_IMAGES_JSON", encoding="utf-8")
+
+        env_fail: dict[str, str] = {"RAPTOR_OPTIMIZE_DISK": "1"}
+        if trigger == "ok_marker":
+            # Firma desactualizada -> dispara purga por .raptor_odm_ok sin .raptor_purgado previo
+            (proj / ".raptor_odm_ok").write_text("firma_vieja\n", encoding="utf-8")
+            env_fail["RAPTOR_FORCE_ODM"] = "0"
+        else:
+            # Corrida interrumpida sin .raptor_odm_ok ni .raptor_purgado -> dispara purga por RAPTOR_FORCE_ODM=1
+            env_fail["RAPTOR_FORCE_ODM"] = "1"
+
+        real_rm = shutil.which("rm")
+        assert real_rm is not None
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        fake_rm = fake_bin / "rm"
+        fake_rm.write_text(
+            f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == *"/opensfm" ]]; then
+    for prev in "$@"; do
+      [[ "$prev" == *"/.raptor_odm_ok" ]] && "{real_rm}" -rf "$prev"
+    done
+    echo "simulated rm failure on $arg" >&2
+    exit 1
+  fi
+done
+exec "{real_rm}" "$@"
+""",
+            encoding="utf-8",
+        )
+        fake_rm.chmod(0o755)
+        env_fail["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+
+        # 1) Falla a mitad de rm -rf invocando run_odm exactamente como en producción
+        #    (`if ( run_odm ... )`, donde Bash desactiva errexit):
+        #    .raptor_odm_ok puede haberse borrado ya, pero .raptor_purgado sobrevive y ODM no corre.
+        r_fail = _correr_bash(
+            tmp_path,
+            STUB_INVOCAR_COMPLETO + "\nif ( run_odm rgb rgb_odm 8 4 --dsm ); then exit 0; else exit 1; fi\n",
+            env_extra=env_fail,
+        )
+        assert r_fail.returncode != 0
+        assert "simulated rm failure" in r_fail.stderr
+        assert "Purga incompleta" in r_fail.stdout
+        assert not (proj / ".raptor_odm_ok").exists()
+        assert (proj / ".raptor_purgado").is_file(), ".raptor_purgado debe sobrevivir si la purga falla a mitad"
+        assert (proj / "opensfm" / "stale_marker.txt").is_file()
+        assert (proj / "odm_texturing" / "stale_tex.obj").is_file()
+        assert not (tmp_path / "calls.log").exists()
+
+        # 2) Siguiente corrida SIN RAPTOR_FORCE_ODM=1: .raptor_purgado fuerza completar la purga y luego se elimina
+        stub_verify = (
+            STUB_INVOCAR_COMPLETO
+            + r"""
+_orig_odm_invocar="$(declare -f _odm_invocar)"
+eval "${_orig_odm_invocar/_odm_invocar/_odm_base}"
+_odm_invocar() {
+  local p="processing/$1"
+  local resume="$5"
+  if [[ "$resume" == "" ]]; then
+    [[ ! -e "$p/opensfm/stale_marker.txt" ]] || { echo "STALE_OPENSFM_LEFT" >&2; return 87; }
+    [[ ! -e "$p/odm_texturing/stale_tex.obj" ]] || { echo "STALE_TEX_LEFT" >&2; return 88; }
+    [[ ! -e "$p/images.json" ]] || { echo "STALE_IMAGES_LEFT" >&2; return 89; }
+    [[ ! -e "$p/.raptor_purgado" ]] || { echo "PURGADO_STILL_EXISTS" >&2; return 90; }
+  fi
+  _odm_base "$@"
+}
+"""
+        )
+        r_recover = _correr_bash(
+            tmp_path,
+            stub_verify + "\nif ( run_odm rgb rgb_odm 8 4 --dsm ); then exit 0; else exit 1; fi\n",
+            env_extra={"RAPTOR_FORCE_ODM": "0", "RAPTOR_OPTIMIZE_DISK": "1"},
+        )
+        assert r_recover.returncode == 0, r_recover.stdout + r_recover.stderr
+        assert len((tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()) == 2
+        assert not (proj / ".raptor_purgado").exists()
+        assert not (proj / "opensfm" / "stale_marker.txt").exists()
+        assert not (proj / "odm_texturing" / "stale_tex.obj").exists()
+        assert "STALE_IMAGES_JSON" not in (proj / "images.json").read_text(encoding="utf-8")
+        assert (proj / ".raptor_odm_ok").is_file()
+
+    def test_purga_maneja_symlink_roto_en_raptor_purgado(self, tmp_path):
+        proj = _preparar_proyecto(tmp_path)
+        (proj / "opensfm").mkdir(parents=True)
+        (proj / "opensfm" / "stale_marker.txt").write_text("stale", encoding="utf-8")
+        (proj / ".raptor_purgado").symlink_to(tmp_path / "no_existe" / "target")
+
+        r = _correr_bash(
+            tmp_path,
+            STUB_INVOCAR_COMPLETO + "\nif ( run_odm rgb rgb_odm 8 4 --dsm ); then exit 0; else exit 1; fi\n",
+            env_extra={"RAPTOR_FORCE_ODM": "0", "RAPTOR_OPTIMIZE_DISK": "1"},
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert not (proj / ".raptor_purgado").exists() and not (proj / ".raptor_purgado").is_symlink()
+        assert not (proj / "opensfm" / "stale_marker.txt").exists()
+        assert (proj / ".raptor_odm_ok").is_file()
+
+    def test_reintento_real_con_force_odm_preserva_fase1_tras_fallo_transitorio_fase2(self, tmp_path):
+        """Caso A: con RAPTOR_FORCE_ODM=1, si el intento 1 purga restos previos,
+        completa Fase 1 (opensfm/reconstruction.json + centinela) y sufre un fallo
+        transitorio en Fase 2, el intento 2 del bucle real NO debe re-purgar opensfm/."""
+        proj = _preparar_proyecto(tmp_path)
+        (proj / ".raptor_odm_ok").write_text("firma_vieja\n", encoding="utf-8")
+        (proj / "opensfm").mkdir(parents=True)
+        (proj / "opensfm" / "stale_pre_run.txt").write_text("stale", encoding="utf-8")
+
+        stub = (
+            STUB_INVOCAR_COMPLETO
+            + r"""
+_orig_odm_invocar="$(declare -f _odm_invocar)"
+eval "${_orig_odm_invocar/_odm_invocar/_odm_base}"
+_odm_invocar() {
+  local p="processing/$1"
+  local resume="$5"
+  if [[ "$resume" == "" ]]; then
+    if [[ ! -f "attempt1_fase1_done" ]]; then
+      [[ ! -e "$p/opensfm/stale_pre_run.txt" ]] || { echo "STALE_NOT_PURGED_ON_ATTEMPT1" >&2; return 91; }
+      _odm_base "$@"
+      echo "fase1_ok" > "$p/opensfm/fase1_sentinel.txt"
+      : > attempt1_fase1_done
+      return 0
+    fi
+    # Intento 2: Fase 1 NO debió ser purgada por RAPTOR_FORCE_ODM=1
+    [[ -f "$p/opensfm/fase1_sentinel.txt" ]] || { echo "FASE1_WAS_REPURGED_ON_RETRY" >&2; return 92; }
+    [[ -f "$p/opensfm/reconstruction.json" ]] || { echo "RECON_WAS_REPURGED_ON_RETRY" >&2; return 93; }
+    echo "PRESERVED_IN_RETRY" > retry_check.txt
+    _odm_base "$@"
+    return 0
+  fi
+  if [[ ! -f "fase2_failed_once" ]]; then
+    : > fase2_failed_once
+    echo "$1|$2|$4|$resume|FAIL_ONCE" >> calls.log
+    # Simula fallo transitorio en Fase 2 tras --optimize-disk-space haber borrado tracks.csv
+    rm -f "$p/opensfm/tracks.csv"
+    return 1
+  fi
+  [[ -f "$p/opensfm/fase1_sentinel.txt" ]] || { echo "FASE1_LOST_BEFORE_FASE2_RETRY" >&2; return 94; }
+  _odm_base "$@"
+}
+"""
+        )
+        r = _correr_despacho_real(
+            tmp_path,
+            stub,
+            env_extra={"RAPTOR_FORCE_ODM": "1", "RAPTOR_OPTIMIZE_DISK": "1"},
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "SENSOR_RGB_STATUS=0" in r.stdout, r.stdout + r.stderr
+        assert "reintentando" in r.stdout, r.stdout
+        assert (tmp_path / "retry_check.txt").read_text(encoding="utf-8").strip() == "PRESERVED_IN_RETRY"
+        assert (proj / "opensfm" / "fase1_sentinel.txt").is_file()
+        assert not (proj / "opensfm" / "stale_pre_run.txt").exists()
+        assert (proj / ".raptor_odm_ok").is_file()
+
+    def test_reintento_real_con_force_odm_completa_purga_si_intento1_fallo_en_rm(self, tmp_path):
+        """Caso B: con RAPTOR_FORCE_ODM=1, si rm falla durante la purga en el
+        intento 1, .raptor_purgado sobrevive y el intento 2 (aun forzando
+        RAPTOR_FORCE_ODM=0 en subshell) completa la purga del opensfm/ antiguo
+        antes de correr Fase 1."""
+        proj = _preparar_proyecto(tmp_path)
+        (proj / ".raptor_odm_ok").write_text("firma_vieja\n", encoding="utf-8")
+        (proj / "opensfm").mkdir(parents=True)
+        (proj / "opensfm" / "stale_old.txt").write_text("stale", encoding="utf-8")
+        (proj / "odm_texturing").mkdir(parents=True)
+        (proj / "odm_texturing" / "stale_old.obj").write_text("stale", encoding="utf-8")
+        (proj / "images.json").write_text("STALE_IMAGES_JSON", encoding="utf-8")
+
+        real_rm = shutil.which("rm")
+        assert real_rm is not None
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        fail_flag = tmp_path / "rm_failed_once"
+        fake_rm = fake_bin / "rm"
+        fake_rm.write_text(
+            f"""#!/usr/bin/env bash
+if [[ ! -f "{fail_flag}" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == *"/opensfm" ]]; then
+      for prev in "$@"; do
+        [[ "$prev" == *"/.raptor_odm_ok" ]] && "{real_rm}" -rf "$prev"
+      done
+      : > "{fail_flag}"
+      echo "simulated transient rm failure on $arg" >&2
+      exit 1
+    fi
+  done
+fi
+exec "{real_rm}" "$@"
+""",
+            encoding="utf-8",
+        )
+        fake_rm.chmod(0o755)
+
+        stub = (
+            STUB_INVOCAR_COMPLETO
+            + r"""
+_orig_odm_invocar="$(declare -f _odm_invocar)"
+eval "${_orig_odm_invocar/_odm_invocar/_odm_base}"
+_odm_invocar() {
+  local p="processing/$1"
+  local resume="$5"
+  if [[ "$resume" == "" ]]; then
+    [[ ! -e "$p/opensfm/stale_old.txt" ]] || { echo "STALE_OPENSFM_NOT_PURGED_ON_RETRY" >&2; return 95; }
+    [[ ! -e "$p/odm_texturing/stale_old.obj" ]] || { echo "STALE_TEX_NOT_PURGED_ON_RETRY" >&2; return 96; }
+    [[ ! -e "$p/images.json" ]] || { echo "STALE_IMAGES_NOT_PURGED_ON_RETRY" >&2; return 97; }
+    [[ ! -e "$p/.raptor_purgado" ]] || { echo "PURGADO_STILL_EXISTS_ON_RETRY" >&2; return 98; }
+  fi
+  _odm_base "$@"
+}
+"""
+        )
+        r = _correr_despacho_real(
+            tmp_path,
+            stub,
+            env_extra={
+                "RAPTOR_FORCE_ODM": "1",
+                "RAPTOR_OPTIMIZE_DISK": "1",
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            },
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "SENSOR_RGB_STATUS=0" in r.stdout, r.stdout + r.stderr
+        assert "simulated transient rm failure" in r.stderr
+        assert "Purga incompleta" in r.stdout
+        assert "reintentando" in r.stdout
+        assert fail_flag.is_file()
+        # 0 llamadas a ODM en intento 1 + 2 llamadas (Fase 1 y Fase 2) en intento 2
+        assert len((tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()) == 2
+        assert not (proj / "opensfm" / "stale_old.txt").exists()
+        assert not (proj / "odm_texturing" / "stale_old.obj").exists()
+        assert "STALE_IMAGES_JSON" not in (proj / "images.json").read_text(encoding="utf-8")
+        assert (proj / ".raptor_odm_ok").is_file()

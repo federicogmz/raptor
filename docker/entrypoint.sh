@@ -31,7 +31,7 @@
 #   MAX_CONCURRENCY fuerza los hilos de ODM (default: según RAM disponible)
 #   RAPTOR_ODM_PARALELO  cuántas reconstrucciones a la vez (default: auto)
 #   RAPTOR_OPTIMIZE_DISK 1 (default) = --optimize-disk-space + purga tras exportar; 0 = conservar todo
-#   RAPTOR_FORCE_ODM     1 = ignorar .raptor_odm_ok y reconstruir aunque la firma coincida
+#   RAPTOR_FORCE_ODM     1 = purgar artefactos previos y reconstruir desde cero (ignora .raptor_odm_ok)
 #   PORT / SERVE / VERBOSE
 #
 # Entrega opcional (sin EXPORT_DIR no se exporta nada):
@@ -867,11 +867,20 @@ run_odm() {
     prev_camseed="legacy_unseeded"
   fi
 
-  if [[ -f "$ok_marker" || -f "$purgado_marker" || "$current_camseed" != "$prev_camseed" ]]; then
+  if [[ -d "$proj_dir" && ( "$force_odm" -eq 1 || -f "$ok_marker" || -f "$purgado_marker" || -L "$purgado_marker" || "$current_camseed" != "$prev_camseed" ) ]]; then
     if [[ "$current_camseed" != "$prev_camseed" && -d "${proj_dir}/opensfm" ]]; then
       echo "📷 Semilla intrínseca cambió (${prev_camseed:0:8} → ${current_camseed:0:8}) — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
     fi
-    rm -rf "$ok_marker" "$purgado_marker" "$seed_used_marker" \
+    # Garantiza .raptor_purgado en disco antes de borrar artefactos y solo lo
+    # remueve al final: si la purga se interrumpe a mitad, la siguiente corrida
+    # la reintenta aunque .raptor_odm_ok ya se haya borrado o RAPTOR_FORCE_ODM=0.
+    # No dependemos de set -e: run_odm se invoca dentro de `if ( run_odm ... )`,
+    # donde Bash desactiva errexit.
+    if [[ -L "$purgado_marker" && ! -e "$purgado_marker" ]]; then
+      rm -f "$purgado_marker" || return 1
+    fi
+    [[ -e "$purgado_marker" ]] || touch "$purgado_marker" || return 1
+    rm -rf "$ok_marker" "$seed_used_marker" \
            "${proj_dir}/.raptor_images.json.bak" \
            "${proj_dir}/images.json" "${proj_dir}/img_list.txt" "${proj_dir}/cameras.json" \
            "${proj_dir}/opensfm" "${proj_dir}/openmvs" \
@@ -879,10 +888,12 @@ run_odm() {
            "${proj_dir}/odm_texturing" "${proj_dir}/odm_texturing_25d" \
            "${proj_dir}/odm_georeferencing" "${proj_dir}/odm_orthophoto" \
            "${proj_dir}/odm_dem" "${proj_dir}/odm_report" \
-           "${proj_dir}/entwine_pointcloud"
+           "${proj_dir}/entwine_pointcloud" \
+      || { echo "❌ Purga incompleta en ${proj_dir}" | tee -a "$logfile" || true; return 1; }
+    rm -rf "$purgado_marker" || return 1
   fi
-  mkdir -p "$proj_dir"
-  printf '%s\n' "$current_camseed" > "$seed_used_marker"
+  mkdir -p "$proj_dir" || return 1
+  printf '%s\n' "$current_camseed" > "$seed_used_marker" || return 1
 
   local tracks="${proj_dir}/opensfm/tracks.csv"
   local tracks_bak="${proj_dir}/opensfm/.tracks.csv.bak"
@@ -1564,12 +1575,22 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
       # ODM_Stage detecta sola lo que ya está hecho y lo saltea) así que un
       # reintento inmediato retoma cerca de donde cortó, no repite la
       # reconstrucción entera.
+      _odm_proj="$(_odm_proyecto "$_label")"
       _ODM_REINTENTOS=2
       _odm_intento=1
       _odm_ok=0
       while [[ "$_odm_intento" -le "$_ODM_REINTENTOS" ]]; do
-        if ( run_odm "$_label" "$(_odm_proyecto "$_label")" "$_hilos_light" "$_hilos" \
-              $(_odm_args "$_label") "${HYBRID_BA_FLAG[@]}" ); then
+        if (
+          # En reintentos tras fallo transitorio (p. ej. Fase 2), evitar re-purgar
+          # Fase 1 ya completada si RAPTOR_FORCE_ODM=1: .raptor_odm_ok ya fue
+          # borrado en el intento 1, y si la purga falló a mitad, .raptor_purgado
+          # sobrevive en disco para completarla aunque RAPTOR_FORCE_ODM=0.
+          if [[ "$_odm_intento" -gt 1 && ! -e "processing/${_odm_proj}/.raptor_odm_ok" ]]; then
+            RAPTOR_FORCE_ODM=0
+          fi
+          run_odm "$_label" "$_odm_proj" "$_hilos_light" "$_hilos" \
+            $(_odm_args "$_label") "${HYBRID_BA_FLAG[@]}"
+        ); then
           _odm_ok=1
           break
         fi
