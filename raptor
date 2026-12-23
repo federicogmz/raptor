@@ -317,6 +317,12 @@ Persistencia y automatización:
                            defecto NO: en CI eso sería un cuelgue)
   --port N                 Puerto del geovisor si se usa --serve
 
+Calibración radiométrica térmica (variables de entorno opcionales):
+  THERMAL_EMISSIVITY       Emisividad superficial [0.10, 1.00] (default: 0.96)
+  THERMAL_HUMIDITY         Humedad relativa % [1.0, 100.0] (default: 15.0)
+  THERMAL_DISTANCE         Distancia al objetivo m [1.0, 25.0] (default: 25.0)
+  THERMAL_REFLECTION       Temperatura reflejada °C [-40.0, 500.0] (default: 19.0)
+
 Sale con código != 0 si el pipeline falla, para poder encadenarlo en CI.
 EOF
 }
@@ -431,6 +437,13 @@ cmd_run() {
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
   [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
   [[ -n "${RAPTOR_THERMAL_NO_AUTOTUNE:-}" ]] && args+=(-e "RAPTOR_THERMAL_NO_AUTOTUNE=${RAPTOR_THERMAL_NO_AUTOTUNE}")
+  local _tvar _tval
+  for _tvar in THERMAL_EMISSIVITY THERMAL_HUMIDITY THERMAL_DISTANCE THERMAL_REFLECTION; do
+    _tval="${!_tvar:-}"
+    if [[ -n "${_tval//[[:space:]]/}" ]]; then
+      args+=(-e "${_tvar}=${_tval}")
+    fi
+  done
 
   if [[ -n "$input" ]]; then
     input="$(abs "$input")"
@@ -531,6 +544,10 @@ para instalarla una vez y dejarla andando sin volver a ejecutar este comando.
   --fg              No hacer deploy persistente: correr en primer plano,
                      pegado a la terminal, sin --restart (para debug).
 
+Si THERMAL_EMISSIVITY, THERMAL_HUMIDITY, THERMAL_DISTANCE o THERMAL_REFLECTION
+están exportadas (no vacías) en el host, se reenvían al contenedor (también en
+raptor start/restart/install) y quedan fijadas hasta redesplegar (o usa --env).
+
 raptor logs     Ver el log en vivo de la webapp persistente
 raptor stop      Parar la webapp persistente
 raptor status    Ver si está corriendo
@@ -547,6 +564,13 @@ EOF
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
   [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
   [[ -n "${RAPTOR_THERMAL_NO_AUTOTUNE:-}" ]] && args+=(-e "RAPTOR_THERMAL_NO_AUTOTUNE=${RAPTOR_THERMAL_NO_AUTOTUNE}")
+  local _tvar _tval
+  for _tvar in THERMAL_EMISSIVITY THERMAL_HUMIDITY THERMAL_DISTANCE THERMAL_REFLECTION; do
+    _tval="${!_tvar:-}"
+    if [[ -n "${_tval//[[:space:]]/}" ]]; then
+      args+=(-e "${_tvar}=${_tval}")
+    fi
+  done
   if [[ -n "$export_dir" ]]; then
     export_dir="$(abs "$export_dir")"
     mkdir -p "$export_dir" 2>/dev/null || morir "no se pudo crear la carpeta de entrega: $export_dir"

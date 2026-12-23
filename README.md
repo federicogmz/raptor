@@ -93,9 +93,15 @@ Calibration parameters are fully customizable via CLI, environment variables, or
 * **Reflected Temperature (`reflection`):** Background reflected temperature in °C. Valid range `[-40.0, 500.0]°C`. SIATA default: `19.0°C`.
 
 ### Parameter Resolution & Precedence
-1. **Explicit parameter** (CLI `--emissivity` or Web UI form).
-2. **Environment variable** (`THERMAL_EMISSIVITY`, `THERMAL_HUMIDITY`, `THERMAL_DISTANCE`, `THERMAL_REFLECTION`).
+1. **Explicit parameter** (internal `scripts/run_zenith_pipeline.py` CLI flags `--emissivity`, `--humidity`, `--distance`, `--reflection` — not `./raptor run` flags — or Web UI form).
+2. **Environment variable** (`THERMAL_EMISSIVITY`, `THERMAL_HUMIDITY`, `THERMAL_DISTANCE`, `THERMAL_REFLECTION` — forwarded automatically when set and non-empty by `./raptor run` and `./raptor webapp` as well as `start`/`restart`/`install`, remaining pinned in the persistent container until redeployed).
 3. **SIATA Emergency Baseline** (`0.96, 15.0, 25.0, 19.0`).
+
+Example with `./raptor run` (e.g., urban flight calibration):
+```bash
+THERMAL_EMISSIVITY=0.95 THERMAL_HUMIDITY=65 THERMAL_DISTANCE=20 THERMAL_REFLECTION=24 \
+  ./raptor run --input ./photos --mode 3d
+```
 
 ### Compatibility & Traceability
 * **R-JPEG v1 Compatibility (Zenmuse H20T):** Automatically detects DIRP firmware constraints requiring humidity $\ge 20\%$ (returncode 253) and performs an immediate clamped fallback to guarantee 100% conversion success without manual intervention.
@@ -575,6 +581,10 @@ Useful environment variables (`-e VAR=value`):
 | `RAPTOR_TRIM_THERMAL_HULL` | `auto` | `auto` \| `on` \| `off`. Controls convex-hull edge trim on `thermal_orthomosaic.tif` (`auto` skips single-plane hull trim under strong relief `p95-p5 > max(80m, 0.75*AGL)` or excessive trim `> RAPTOR_THNAT_MAX_TRIM_FRAC` and rescues hull-crossing hotspots; `on` forces pure hull trim without border rescue; `off` disables spatial hull trim) |
 | `RAPTOR_THNAT_MAX_TRIM_FRAC` | `0.35` | Maximum fraction (`0.0–1.0`) of valid thermal pixels that `RAPTOR_TRIM_THERMAL_HULL=auto` allows the footprint hull to remove before aborting the hull trim |
 | `RAPTOR_THNAT_HOTSPOT_PROTECT_C` | `40.0` | Temperature threshold (`[20.0, 150.0]` °C) above which relative thermal hotspot clusters (`T - med_9x9 > 10 °C`, `>= 3 px`) crossing the hull boundary are rescued (`2 px` dilation within `12 px` of the hull) in `RAPTOR_TRIM_THERMAL_HULL=auto` |
+| `THERMAL_EMISSIVITY` | `0.96` | Surface emissivity `[0.10, 1.00]` for DJI Thermal SDK radiometric calibration (forwarded automatically by `./raptor run` and `./raptor webapp` when set and non-empty) |
+| `THERMAL_HUMIDITY` | `15.0` | Atmospheric relative humidity `[1.0, 100.0]` % for DJI Thermal SDK (auto-clamped to `20%` on H20T R-JPEG v1; forwarded automatically by `./raptor run` and `./raptor webapp`) |
+| `THERMAL_DISTANCE` | `25.0` | Target distance `[1.0, 25.0]` m for DJI Thermal SDK (forwarded automatically by `./raptor run` and `./raptor webapp`) |
+| `THERMAL_REFLECTION` | `19.0` | Reflected background temperature `[-40.0, 500.0]` °C for DJI Thermal SDK (forwarded automatically by `./raptor run` and `./raptor webapp`) |
 
 ### Delivering the products
 

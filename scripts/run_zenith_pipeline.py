@@ -48,26 +48,12 @@ def main():
     )
     flat_elevation = float(os.environ["FLAT_ELEVATION"]) if os.environ.get("FLAT_ELEVATION") else args.flat_elevation
 
-    emissivity = (
-        float(os.environ["THERMAL_EMISSIVITY"])
-        if "THERMAL_EMISSIVITY" in os.environ and os.environ["THERMAL_EMISSIVITY"].strip()
-        else args.emissivity
-    )
-    humidity = (
-        float(os.environ["THERMAL_HUMIDITY"])
-        if "THERMAL_HUMIDITY" in os.environ and os.environ["THERMAL_HUMIDITY"].strip()
-        else args.humidity
-    )
-    distance = (
-        float(os.environ["THERMAL_DISTANCE"])
-        if "THERMAL_DISTANCE" in os.environ and os.environ["THERMAL_DISTANCE"].strip()
-        else args.distance
-    )
-    reflection = (
-        float(os.environ["THERMAL_REFLECTION"])
-        if "THERMAL_REFLECTION" in os.environ and os.environ["THERMAL_REFLECTION"].strip()
-        else args.reflection
-    )
+    # Precedencia radiométrica (CLI > env > default SIATA) delegada al SSOT
+    # core.thermal_params.resolve_thermal_params() dentro de run_zenith_25d().
+    emissivity = args.emissivity
+    humidity = args.humidity
+    distance = args.distance
+    reflection = args.reflection
     crs = os.environ.get("EXPORT_EPSG", args.crs)
     if crs and crs.lower() == "source":
         crs = None
