@@ -1203,8 +1203,10 @@ def test_prepare_dji_dirp_invalidates_legacy_cache_and_odm_ok(tmp_path, monkeypa
     meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta_after["k100_floor"] == 23315
     assert not odm_ok.exists(), ".raptor_odm_ok debe invalidarse tras re-codificar frames"
+    assert (out_dir / ".raptor_purgado").is_file(), ".raptor_purgado debe marcarse tras re-codificar con estado previo"
 
-    # Segunda corrida con firma y k100_floor vigentes: reutiliza dst sin invalidar .raptor_odm_ok
+    # Segunda corrida con firma y k100_floor vigentes: reutiliza dst sin invalidar .raptor_odm_ok ni crear .raptor_purgado
+    (out_dir / ".raptor_purgado").unlink()
     odm_ok.write_text("firma_actual\n", encoding="utf-8")
     prepare_thermal_native_odm._prepare_dji_dirp(
         src_dir=str(src_dir),
@@ -1217,3 +1219,400 @@ def test_prepare_dji_dirp_invalidates_legacy_cache_and_odm_ok(tmp_path, monkeypa
         meta_path=str(meta_path),
     )
     assert odm_ok.is_file(), ".raptor_odm_ok debe conservarse cuando nuevas == 0"
+    assert not (out_dir / ".raptor_purgado").exists(), ".raptor_purgado no debe crearse cuando nuevas == 0"
+
+
+def test_prepare_dji_dirp_nonfinite_pixels_logged_and_filled(tmp_path, monkeypatch, capsys):
+    """Píxeles no-finitos (NaN/+inf/-inf) en _prepare_dji_dirp() se rellenan con la
+    mediana válida (o 20.0 °C si todo el frame es no-finito) y se reportan en stdout."""
+    monkeypatch.setattr(prepare_thermal_native_odm, "DATA_THERMAL", str(tmp_path / "no_data"))
+
+    # 1) Frame parcial con NaN, +inf y -inf
+    src1 = tmp_path / "src_partial"
+    out1 = tmp_path / "out_partial"
+    src1.mkdir()
+    frame = np.full((32, 40), 26.0, dtype=np.float32)
+    frame[0, 0] = np.nan
+    frame[0, 1] = np.inf
+    frame[0, 2] = -np.inf
+    tif1 = src1 / "DJI_0010_T.tif"
+    _make_radiometric_float_tif(tif1, frame, with_focal=False, with_gps=True)
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src1))
+
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src1),
+        src_files=[str(tif1)],
+        prev_meta={},
+        output_dir=str(out1),
+        images_dir=str(out1 / "images"),
+        geo_txt=str(out1 / "geo.txt"),
+        seed_path=str(out1 / ".raptor_camera_seed.json"),
+        meta_path=str(out1 / ".raptor_thermal_meta.json"),
+    )
+    log1 = capsys.readouterr().out
+    assert "3 px no-finitos (NaN/±inf) en 1 frame(s)" in log1
+    assert "fallback 20.0" not in log1
+    ds1 = gdal.Open(str(out1 / "images" / "DJI_0010_T.tif"))
+    u16_1 = ds1.GetRasterBand(1).ReadAsArray()
+    ds1 = None
+    expected_26c = int(round((26.0 + 273.15) * 100))
+    assert int(u16_1[0, 0]) == expected_26c
+    assert int(u16_1[0, 1]) == expected_26c
+    assert int(u16_1[0, 2]) == expected_26c
+
+    # 2) Frame 100% no-finito -> fallback 20.0 °C reportado explícitamente
+    src2 = tmp_path / "src_all_nonfinite"
+    out2 = tmp_path / "out_all_nonfinite"
+    src2.mkdir()
+    all_bad = np.full((32, 40), np.nan, dtype=np.float32)
+    all_bad[0, :] = np.inf
+    all_bad[1, :] = -np.inf
+    tif2 = src2 / "DJI_0011_T.tif"
+    _make_radiometric_float_tif(tif2, all_bad, with_focal=False, with_gps=True)
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src2))
+
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src2),
+        src_files=[str(tif2)],
+        prev_meta={},
+        output_dir=str(out2),
+        images_dir=str(out2 / "images"),
+        geo_txt=str(out2 / "geo.txt"),
+        seed_path=str(out2 / ".raptor_camera_seed.json"),
+        meta_path=str(out2 / ".raptor_thermal_meta.json"),
+    )
+    log2 = capsys.readouterr().out
+    assert "1,280 px no-finitos (NaN/±inf) en 1 frame(s)" in log2
+    assert "1 frame(s) 100% no-finitos con fallback 20.0 °C" in log2
+    ds2 = gdal.Open(str(out2 / "images" / "DJI_0011_T.tif"))
+    u16_2 = ds2.GetRasterBand(1).ReadAsArray()
+    ds2 = None
+    assert np.all(u16_2 == 29315)
+
+    # 3) Frame limpio sin no-finitos -> sin aviso ruidoso
+    src3 = tmp_path / "src_clean"
+    out3 = tmp_path / "out_clean"
+    src3.mkdir()
+    tif3 = src3 / "DJI_0012_T.tif"
+    _make_radiometric_float_tif(tif3, np.full((32, 40), 24.0, dtype=np.float32), with_focal=False, with_gps=True)
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src3))
+
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src3),
+        src_files=[str(tif3)],
+        prev_meta={},
+        output_dir=str(out3),
+        images_dir=str(out3 / "images"),
+        geo_txt=str(out3 / "geo.txt"),
+        seed_path=str(out3 / ".raptor_camera_seed.json"),
+        meta_path=str(out3 / ".raptor_thermal_meta.json"),
+    )
+    log3 = capsys.readouterr().out
+    assert "no-finitos" not in log3
+
+
+def test_prepare_dji_dirp_raptor_purgado_lifecycle(tmp_path, monkeypatch, capsys):
+    """Verifica creación/omisión de .raptor_purgado en todos los estados de _prepare_dji_dirp():
+    corrida limpia, reutilización completa, re-codificación tras corrida completa y
+    re-codificación tras corrida interrumpida (sin .raptor_odm_ok)."""
+    src_dir = tmp_path / "src_lifecycle"
+    out_dir = tmp_path / "out_lifecycle"
+    imgs_dir = out_dir / "images"
+    meta_path = out_dir / ".raptor_thermal_meta.json"
+    src_dir.mkdir(parents=True)
+
+    tif = src_dir / "DJI_0020_T.tif"
+    _make_radiometric_float_tif(tif, np.full((32, 40), 25.0, dtype=np.float32), with_focal=False, with_gps=True)
+    monkeypatch.setattr(prepare_thermal_native_odm, "DATA_THERMAL", str(tmp_path / "no_data"))
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src_dir))
+
+    def _run(prev_meta: dict) -> str:
+        prepare_thermal_native_odm._prepare_dji_dirp(
+            src_dir=str(src_dir),
+            src_files=[str(tif)],
+            prev_meta=prev_meta,
+            output_dir=str(out_dir),
+            images_dir=str(imgs_dir),
+            geo_txt=str(out_dir / "geo.txt"),
+            seed_path=str(out_dir / ".raptor_camera_seed.json"),
+            meta_path=str(meta_path),
+        )
+        return capsys.readouterr().out
+
+    # 1) Corrida limpia desde cero -> NO crea .raptor_purgado
+    _run({})
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 2) Reutilización completa (nuevas == 0) con .raptor_odm_ok + opensfm/ -> no borra ok ni crea .raptor_purgado
+    (out_dir / "opensfm").mkdir(parents=True)
+    (out_dir / ".raptor_odm_ok").write_text("firma_ok\n", encoding="utf-8")
+    meta1 = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    _run(meta1)
+    assert (out_dir / ".raptor_odm_ok").is_file()
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 3) Re-codificación (nuevas > 0) con .raptor_odm_ok + opensfm/ -> borra ok y crea .raptor_purgado
+    _make_radiometric_float_tif(tif, np.full((32, 40), 28.0, dtype=np.float32), with_focal=False, with_gps=True)
+    st = tif.stat()
+    os.utime(tif, (st.st_atime + 5, st.st_mtime + 5))
+    log_completed = _run(meta1)
+    assert not (out_dir / ".raptor_odm_ok").exists()
+    assert (out_dir / ".raptor_purgado").is_file()
+    assert (out_dir / ".raptor_purgado").read_bytes() == b""
+    assert ".raptor_purgado" in log_completed
+
+    # 4) Re-codificación (nuevas > 0) en corrida interrumpida (sin .raptor_odm_ok, con opensfm/ previo)
+    (out_dir / ".raptor_purgado").unlink()
+    meta2 = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    _make_radiometric_float_tif(tif, np.full((32, 40), 30.0, dtype=np.float32), with_focal=False, with_gps=True)
+    st2 = tif.stat()
+    os.utime(tif, (st2.st_atime + 10, st2.st_mtime + 10))
+    log_interrupted = _run(meta2)
+    assert not (out_dir / ".raptor_odm_ok").exists()
+    assert (out_dir / ".raptor_purgado").is_file()
+    assert ".raptor_purgado" in log_interrupted
+
+
+def test_prepare_radiometric_tiff_reencode_marks_raptor_purgado(tmp_path, monkeypatch):
+    """El flujo hermano _prepare_radiometric_tiff() también debe marcar .raptor_purgado
+    cuando re-codifica frames in-place sobre artefactos ODM previos, y omitirlo en
+    corrida limpia o reutilización completa."""
+    data_th, _sdk_raw, out_dir, imgs_dir, _geo_txt = _patch_prepare_dirs(monkeypatch, tmp_path)
+    data_th.mkdir(parents=True, exist_ok=True)
+    src_tif = data_th / "RAD_0001.tif"
+    _make_radiometric_float_tif(src_tif, np.full((64, 80), 22.0, dtype=np.float32), with_focal=True, with_gps=True)
+
+    # 1) Corrida limpia -> no crea .raptor_purgado (aunque cree .raptor_src_exif.exif_cache.json y semilla)
+    prepare_thermal_native_odm.main()
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 2) Reutilización completa con artefactos ODM previos -> conserva .raptor_odm_ok y no crea .raptor_purgado
+    (out_dir / "opensfm").mkdir(parents=True)
+    (out_dir / ".raptor_odm_ok").write_text("firma_ok\n", encoding="utf-8")
+    prepare_thermal_native_odm.main()
+    assert (out_dir / ".raptor_odm_ok").is_file()
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 3) Re-codificación in-place -> borra .raptor_odm_ok y crea .raptor_purgado
+    _make_radiometric_float_tif(src_tif, np.full((64, 80), 27.5, dtype=np.float32), with_focal=True, with_gps=True)
+    st = src_tif.stat()
+    os.utime(src_tif, (st.st_atime + 5, st.st_mtime + 5))
+    prepare_thermal_native_odm.main()
+    assert not (out_dir / ".raptor_odm_ok").exists()
+    assert (out_dir / ".raptor_purgado").is_file()
+
+
+def test_prepare_dji_dirp_removing_photo_marks_raptor_purgado(tmp_path, monkeypatch, capsys):
+    """Eliminar una foto del set (2 -> 1, nuevas == 0, eliminadas == 1) con opensfm/
+    previo (corrida interrumpida sin .raptor_odm_ok) también debe crear .raptor_purgado."""
+    src_dir = tmp_path / "src_remove"
+    out_dir = tmp_path / "out_remove"
+    imgs_dir = out_dir / "images"
+    meta_path = out_dir / ".raptor_thermal_meta.json"
+    src_dir.mkdir(parents=True)
+
+    tif1 = src_dir / "DJI_0030_T.tif"
+    tif2 = src_dir / "DJI_0031_T.tif"
+    _make_radiometric_float_tif(tif1, np.full((32, 40), 25.0, dtype=np.float32), with_focal=False, with_gps=True)
+    _make_radiometric_float_tif(tif2, np.full((32, 40), 26.0, dtype=np.float32), with_focal=False, with_gps=True)
+    monkeypatch.setattr(prepare_thermal_native_odm, "DATA_THERMAL", str(tmp_path / "no_data"))
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src_dir))
+
+    # 1) Corrida inicial con 2 fotos -> sin artefactos ODM previos no crea .raptor_purgado
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src_dir),
+        src_files=[str(tif1), str(tif2)],
+        prev_meta={},
+        output_dir=str(out_dir),
+        images_dir=str(imgs_dir),
+        geo_txt=str(out_dir / "geo.txt"),
+        seed_path=str(out_dir / ".raptor_camera_seed.json"),
+        meta_path=str(meta_path),
+    )
+    capsys.readouterr()
+    assert sorted(os.listdir(imgs_dir)) == ["DJI_0030_T.tif", "DJI_0031_T.tif"]
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 2) Corrida ODM interrumpida (opensfm/ presente, sin .raptor_odm_ok) + retiro de 1 foto (2 -> 1)
+    (out_dir / "opensfm").mkdir(parents=True)
+    prev_meta = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    prepare_thermal_native_odm._prepare_dji_dirp(
+        src_dir=str(src_dir),
+        src_files=[str(tif1)],
+        prev_meta=prev_meta,
+        output_dir=str(out_dir),
+        images_dir=str(imgs_dir),
+        geo_txt=str(out_dir / "geo.txt"),
+        seed_path=str(out_dir / ".raptor_camera_seed.json"),
+        meta_path=str(meta_path),
+    )
+    out_log = capsys.readouterr().out
+    assert sorted(os.listdir(imgs_dir)) == ["DJI_0030_T.tif"]
+    assert "0 TIFF re-encodeados nuevos, 1 ya existentes" in out_log
+    assert "1 frame(s) eliminados" in out_log
+    assert not (out_dir / ".raptor_odm_ok").exists()
+    assert (out_dir / ".raptor_purgado").is_file()
+
+
+def test_prepare_flir_rjpeg_reencode_marks_raptor_purgado(tmp_path, monkeypatch):
+    """_prepare_flir_rjpeg() debe invalidar .raptor_odm_ok y crear .raptor_purgado al
+    re-codificar/actualizar un R-JPEG modificado con artefactos ODM previos."""
+    src_dir = tmp_path / "src_flir"
+    out_dir = tmp_path / "out_flir"
+    imgs_dir = out_dir / "images"
+    meta_path = out_dir / ".raptor_thermal_meta.json"
+    src_dir.mkdir(parents=True)
+    monkeypatch.setattr(prepare_thermal_native_odm, "NPROCS", 1)
+
+    flir_src = src_dir / "XT_0001.jpg"
+    _make_flir_rjpeg(flir_src, w=64, h=48, with_lwir_xmp=False)
+
+    def _run(prev_meta: dict) -> None:
+        prepare_thermal_native_odm._prepare_flir_rjpeg(
+            src_files=[str(flir_src)],
+            prev_meta=prev_meta,
+            output_dir=str(out_dir),
+            images_dir=str(imgs_dir),
+            geo_txt=str(out_dir / "geo.txt"),
+            seed_path=str(out_dir / ".raptor_camera_seed.json"),
+            meta_path=str(meta_path),
+        )
+
+    # 1) Corrida limpia -> no crea .raptor_purgado
+    _run({})
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 2) Reutilización completa con .raptor_odm_ok + opensfm/ -> conserva ok y no crea .raptor_purgado
+    (out_dir / "opensfm").mkdir(parents=True)
+    (out_dir / ".raptor_odm_ok").write_text("firma_ok\n", encoding="utf-8")
+    meta1 = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    _run(meta1)
+    assert (out_dir / ".raptor_odm_ok").is_file()
+    assert not (out_dir / ".raptor_purgado").exists()
+
+    # 3) R-JPEG modificado -> borra .raptor_odm_ok y crea .raptor_purgado
+    _make_flir_rjpeg(flir_src, w=64, h=48, with_lwir_xmp=False, rel_alt=180.0)
+    st = flir_src.stat()
+    os.utime(flir_src, (st.st_atime + 5, st.st_mtime + 5))
+    _run(meta1)
+    assert not (out_dir / ".raptor_odm_ok").exists()
+    assert (out_dir / ".raptor_purgado").is_file()
+
+
+def test_integration_prepare_dji_dirp_to_run_odm_purges_without_force(tmp_path, monkeypatch):
+    """Integración real _prepare_dji_dirp() -> run_odm (docker/entrypoint.sh):
+    tras re-codificar frames in-place (mismo tamaño de archivo), una re-corrida
+    de run_odm SIN RAPTOR_FORCE_ODM=1 debe purgar opensfm/, odm_texturing/ y
+    odm_orthophoto/ antiguos, remover .raptor_purgado y conservar images/ y geo.txt,
+    tanto tras corrida completa (.raptor_odm_ok) como tras corrida interrumpida."""
+    from tests.test_run_odm_optimize_disk import STUB_INVOCAR_COMPLETO, _correr_bash
+
+    odm_env = {"RAPTOR_FORCE_ODM": "0", "RAPTOR_OPTIMIZE_DISK": "1"}
+
+    src_dir = tmp_path / "preprocessing" / "thermal_dji_sdk"
+    proj = tmp_path / "processing" / "thermal_native_odm"
+    imgs_dir = proj / "images"
+    meta_path = proj / ".raptor_thermal_meta.json"
+    src_dir.mkdir(parents=True)
+    (tmp_path / "outputs" / "logs").mkdir(parents=True, exist_ok=True)
+
+    frame_v1 = np.full((32, 40), 25.0, dtype=np.float32)
+    frame_v1[0, 0] = -42.45
+    src_tif = src_dir / "DJI_0060_T.tif"
+    _make_radiometric_float_tif(src_tif, frame_v1, with_focal=False, with_gps=True)
+
+    monkeypatch.setattr(prepare_thermal_native_odm, "DATA_THERMAL", str(tmp_path / "no_data"))
+    monkeypatch.setattr(prepare_thermal_native_odm, "SRC_RAW", str(src_dir))
+
+    def _run_prepare(prev_meta: dict) -> None:
+        prepare_thermal_native_odm._prepare_dji_dirp(
+            src_dir=str(src_dir),
+            src_files=[str(src_tif)],
+            prev_meta=prev_meta,
+            output_dir=str(proj),
+            images_dir=str(imgs_dir),
+            geo_txt=str(proj / "geo.txt"),
+            seed_path=str(proj / ".raptor_camera_seed.json"),
+            meta_path=str(meta_path),
+        )
+
+    # 1) Corrida inicial limpia: prepare + run_odm
+    _run_prepare({})
+    assert not (proj / ".raptor_purgado").exists()
+
+    r1 = _correr_bash(
+        tmp_path,
+        STUB_INVOCAR_COMPLETO + "\nrun_odm thermal thermal_native_odm 4 2\n",
+        env_extra=odm_env,
+    )
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert (proj / ".raptor_odm_ok").is_file()
+    assert not (proj / ".raptor_purgado").exists()
+
+    # Planta marcadores viejos en opensfm/undistorted, odm_texturing y odm_orthophoto
+    (proj / "opensfm" / "undistorted" / "stale_undist.tif").write_text("old", encoding="utf-8")
+    (proj / "odm_texturing" / "stale_tex.obj").write_text("old", encoding="utf-8")
+    (proj / "odm_orthophoto" / "stale_ortho.flag").write_text("old", encoding="utf-8")
+
+    # 2) Simula re-codificación in-place con meta legacy (sin k100_floor) -> mismo tamaño en bytes
+    meta_legacy = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    meta_legacy.pop("k100_floor", None)
+    _run_prepare(meta_legacy)
+    assert not (proj / ".raptor_odm_ok").exists()
+    assert (proj / ".raptor_purgado").is_file()
+
+    # 3) Re-corrida de run_odm SIN RAPTOR_FORCE_ODM=1: debe purgar artefactos viejos antes de Fase 1
+    (tmp_path / "calls.log").unlink()
+    stub_assert_purged = (
+        STUB_INVOCAR_COMPLETO
+        + r"""
+_orig_odm_invocar="$(declare -f _odm_invocar)"
+eval "${_orig_odm_invocar/_odm_invocar/_odm_base}"
+_odm_invocar() {
+  local p="processing/$1"
+  local resume="$5"
+  if [[ "$resume" == "" ]]; then
+    [[ ! -e "$p/opensfm/undistorted/stale_undist.tif" ]] || { echo "STALE_OPENSFM" >&2; return 71; }
+    [[ ! -e "$p/odm_texturing/stale_tex.obj" ]] || { echo "STALE_TEXTURING" >&2; return 72; }
+    [[ ! -e "$p/odm_orthophoto/stale_ortho.flag" ]] || { echo "STALE_ORTHO" >&2; return 73; }
+    [[ -f "$p/images/DJI_0060_T.tif" ]] || { echo "MISSING_IMAGE" >&2; return 74; }
+    [[ -f "$p/geo.txt" ]] || { echo "MISSING_GEO" >&2; return 75; }
+  fi
+  _odm_base "$@"
+}
+"""
+    )
+    r2 = _correr_bash(
+        tmp_path,
+        stub_assert_purged + "\nrun_odm thermal thermal_native_odm 4 2\n",
+        env_extra=odm_env,
+    )
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert len((tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()) == 2
+    assert not (proj / ".raptor_purgado").exists()
+    assert (proj / ".raptor_odm_ok").is_file()
+    assert not (tmp_path / "outputs" / "logs" / ".reusado_thermal").exists()
+
+    # 4) Escenario de corrida interrumpida (sin .raptor_odm_ok, con opensfm/undistorted/ antiguo)
+    (proj / ".raptor_odm_ok").unlink()
+    (proj / "opensfm" / "undistorted" / "stale_undist.tif").write_text("interrupted", encoding="utf-8")
+    (proj / "odm_texturing" / "stale_tex.obj").write_text("interrupted", encoding="utf-8")
+    (proj / "odm_orthophoto" / "stale_ortho.flag").write_text("interrupted", encoding="utf-8")
+
+    meta_curr = prepare_thermal_native_odm._read_prev_meta(str(meta_path))
+    _make_radiometric_float_tif(src_tif, np.full((32, 40), 29.0, dtype=np.float32), with_focal=False, with_gps=True)
+    st = src_tif.stat()
+    os.utime(src_tif, (st.st_atime + 10, st.st_mtime + 10))
+    _run_prepare(meta_curr)
+    assert (proj / ".raptor_purgado").is_file()
+
+    (tmp_path / "calls.log").unlink()
+    r3 = _correr_bash(
+        tmp_path,
+        stub_assert_purged + "\nrun_odm thermal thermal_native_odm 4 2\n",
+        env_extra=odm_env,
+    )
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    assert len((tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()) == 2
+    assert not (proj / ".raptor_purgado").exists()
+    assert (proj / ".raptor_odm_ok").is_file()
