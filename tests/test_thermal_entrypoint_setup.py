@@ -1220,6 +1220,7 @@ class TestRaptorCliThermalFlags:
             return True
 
         monkeypatch.setattr(ctt, "convert_one", _spy_convert_one)
+        monkeypatch.setattr(ctt, "_copy_exif_batch", lambda *_a, **_kw: None)
 
         # (2a) Flujo urbano propagado desde `raptor run` → convert_one recibe exactos (0.95, 65.0, 20.0, 24.0)
         dst_urban = tmp_path / "out_urban"

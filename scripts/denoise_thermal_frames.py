@@ -14,14 +14,28 @@ similitud de intensidad) que sí preserva extremos reales:
 """
 
 import glob
-import subprocess
-import time
 import os
+import subprocess
+import sys
+import time
 
 import numpy as np
 from osgeo import gdal
 
 gdal.UseExceptions()
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from convert_thermal_tiff import (  # noqa: E402
+    STAMP_VERIFIED_TOKEN,
+    _EXIF_COPY_TAGS,
+    find_incomplete_exif_tiffs,
+    remove_stamp,
+    stamp_is_verified,
+)
+from odm_staging import run_exiftool_batch  # noqa: E402
 
 THERMAL_DIR = "preprocessing/thermal_dji_sdk"
 THERMAL_DENOISE_DIR = "preprocessing/thermal_dji_sdk_denoised"
@@ -60,7 +74,10 @@ def main():
     for f in all_files:
         out_f = os.path.join(THERMAL_DENOISE_DIR, os.path.basename(f))
         if os.path.exists(out_f):
-            ds = gdal.Open(out_f)
+            try:
+                ds = gdal.Open(out_f)
+            except RuntimeError:
+                ds = None
             if ds is not None:
                 ds = None
                 ya += 1
@@ -68,6 +85,27 @@ def main():
                 continue
             os.remove(out_f)  # corrupto: se regenera
         files.append(f)
+
+    stamp_path = os.path.join(THERMAL_DENOISE_DIR, ".rtk_xmp_v2")
+    stamp_exists = os.path.isfile(stamp_path)
+    stamp_verified = stamp_is_verified(stamp_path)
+    existing_to_backfill: list[str] = []
+    if existing_files:
+        if not stamp_exists:
+            existing_to_backfill = list(existing_files)
+        else:
+            existing_pairs = [(os.path.join(THERMAL_DIR, os.path.basename(p)), p) for p in existing_files]
+            try:
+                incomplete_pairs = find_incomplete_exif_tiffs(existing_pairs, run_fn=subprocess.run)
+            except RuntimeError as exc:
+                print(f"❌ ERROR verificando EXIF/GPS en frames denoised reutilizados: {exc}")
+                remove_stamp(stamp_path)
+                sys.exit(1)
+            existing_to_backfill = [dst for _src, dst in incomplete_pairs]
+
+    if files or existing_to_backfill:
+        remove_stamp(stamp_path)
+        stamp_verified = False
 
     print(
         f"Denoising {len(files)} frames nuevos (bilateral 3x3, sigma_r={SIGMA_R})"
@@ -108,44 +146,45 @@ def main():
     # GDAL no copia EXIF/GPS/XMP al crear el raster desde cero — se copia acá
     # desde la fuente (mismo patrón que convert_thermal_tiff.py), preservando
     # `-xmp-drone-dji:all` en formato atributo para conservar RtkFlag y RtkStd*.
-    stamp_path = os.path.join(THERMAL_DENOISE_DIR, ".rtk_xmp_v2")
-    targets = list(out_files)
-    if existing_files and not os.path.isfile(stamp_path):
-        targets.extend(existing_files)
-
+    targets = sorted(set(out_files) | set(existing_to_backfill))
     if targets:
-        src_pattern = os.path.join(THERMAL_DIR, "%f.tif")
-        result = subprocess.run(
-            [
-                "exiftool",
-                "-api",
-                "Compact=Shorthand",
-                "-overwrite_original",
-                "-tagsfromfile",
-                src_pattern,
-                "-gps:all",
-                "-xmp-drone-dji:all",
-                "-GimbalYawDegree",
-                "-GimbalPitchDegree",
-                "-GimbalRollDegree",
-                "-FlightYawDegree",
-                "-FlightPitchDegree",
-                "-FlightRollDegree",
-                "-@",
-                "-",
-            ],
-            input="\n".join(targets),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            print(f"  ⚠ No se pudo copiar GPS/gimbal a los frames denoised: {result.stderr[:300]}")
-        else:
-            with open(stamp_path, "w", encoding="utf-8") as fh:
-                fh.write("v2\n")
-    elif existing_files and not os.path.isfile(stamp_path):
+        src_pattern = os.path.join(THERMAL_DIR.replace("%", "%%"), "%f.tif")
+        cmd_prefix = [
+            "exiftool",
+            "-api",
+            "Compact=Shorthand",
+            "-overwrite_original",
+            "-tagsfromfile",
+            src_pattern,
+            *_EXIF_COPY_TAGS,
+        ]
+        try:
+            run_exiftool_batch(
+                cmd_prefix,
+                targets,
+                label="EXIF/GPS frames denoised",
+                run_fn=subprocess.run,
+            )
+            copied_pairs = [(os.path.join(THERMAL_DIR, os.path.basename(p)), p) for p in targets]
+            still_incomplete = find_incomplete_exif_tiffs(copied_pairs, run_fn=subprocess.run)
+        except Exception as exc:
+            print(f"❌ ERROR copiando EXIF/GPS/XMP a frames denoised: {exc}")
+            remove_stamp(stamp_path)
+            sys.exit(1)
+
+        if still_incomplete:
+            sample = ", ".join(os.path.basename(d) for _, d in still_incomplete[:5])
+            more = f" (+{len(still_incomplete) - 5} más)" if len(still_incomplete) > 5 else ""
+            print(
+                f"❌ ERROR: verificación post-copia EXIF/GPS falló en {len(still_incomplete)} "
+                f"frame(s) denoised (ej.: {sample}{more})"
+            )
+            remove_stamp(stamp_path)
+            sys.exit(1)
+
+    if all_files and not stamp_verified:
         with open(stamp_path, "w", encoding="utf-8") as fh:
-            fh.write("v2\n")
+            fh.write(f"{STAMP_VERIFIED_TOKEN}\n")
 
 
 if __name__ == "__main__":

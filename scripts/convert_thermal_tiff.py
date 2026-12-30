@@ -27,6 +27,7 @@ gdal.UseExceptions()
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hardware import safe_concurrency  # noqa: E402
+from odm_staging import has_gps_coords, read_exif_tags_batch, run_exiftool_batch  # noqa: E402
 
 _REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_DIR not in sys.path:
@@ -123,18 +124,6 @@ def _write_float32_gtiff(
     ds = None
 
 
-def _copy_exif_best_effort(src_path: str, dst_tif: str) -> None:
-    try:
-        subprocess.run(
-            _build_exiftool_cmd(src_path, dst_tif),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except Exception:
-        pass
-
-
 def convert_one(
     src_jpg: str,
     dst_tif: str,
@@ -143,7 +132,10 @@ def convert_one(
     distance: Optional[float] = None,
     reflection: Optional[float] = None,
 ) -> bool:
-    """Convierte un R-JPEG DJI DIRP a GeoTIFF Float32 usando dji_irp."""
+    """Convierte un R-JPEG DJI DIRP a GeoTIFF Float32 usando dji_irp.
+
+    Nota: EXIF/GPS/XMP se copian en lotes verificados al cierre en ``main()``.
+    """
     cfg = resolve_thermal_params(emissivity, humidity, distance, reflection)
     emissivity = cfg["emissivity"]
     humidity = cfg["humidity"]
@@ -184,7 +176,6 @@ def convert_one(
         w, h = size
         arr = raw.reshape(h, w)
         _write_float32_gtiff(dst_tif, arr)
-        _copy_exif_best_effort(src_jpg, dst_tif)
         return True
 
     finally:
@@ -193,11 +184,13 @@ def convert_one(
 
 
 def convert_one_flir(src_jpg: str, dst_tif: str) -> bool:
-    """Convierte un R-JPEG FLIR APP1 a GeoTIFF Float32 °C vía Planck + exiftool."""
+    """Convierte un R-JPEG FLIR APP1 a GeoTIFF Float32 °C vía Planck + exiftool.
+
+    Nota: EXIF/GPS/XMP se copian en lotes verificados al cierre en ``main()``.
+    """
     try:
         arr = extract_flir_temperature_c(src_jpg)
         _write_float32_gtiff(dst_tif, arr)
-        _copy_exif_best_effort(src_jpg, dst_tif)
         return True
     except Exception as exc:
         if os.path.exists(dst_tif):
@@ -266,11 +259,13 @@ def _read_radiometric_tiff_celsius(src_tif: str) -> tuple[np.ndarray, str, Optio
 
 
 def convert_one_radiometric_tiff(src_tif: str, dst_tif: str) -> bool:
-    """Normaliza un TIFF radiométrico (uint16 centi/deci-Kelvin o Float32/64 °C/K) a GeoTIFF Float32 °C."""
+    """Normaliza un TIFF radiométrico (uint16 centi/deci-Kelvin o Float32/64 °C/K) a GeoTIFF Float32 °C.
+
+    Nota: EXIF/GPS/XMP se copian en lotes verificados al cierre en ``main()``.
+    """
     try:
         temp_c, proj, gt = _read_radiometric_tiff_celsius(src_tif)
         _write_float32_gtiff(dst_tif, temp_c, projection=proj, geotransform=gt)
-        _copy_exif_best_effort(src_tif, dst_tif)
         return True
     except Exception as exc:
         if os.path.exists(dst_tif):
@@ -305,6 +300,25 @@ _EXIF_COPY_TAGS = [
 ]
 
 
+STAMP_VERIFIED_TOKEN = "v2-verified"
+_CORE_EXIF_TAGS = ["GPSLatitude", "GPSLongitude", "Make", "Model", "DateTimeOriginal"]
+
+
+def _has_core_exif(exif: Optional[dict]) -> bool:
+    if not isinstance(exif, dict):
+        return False
+    if has_gps_coords(exif):
+        return True
+    for key in ("Make", "Model", "DateTimeOriginal"):
+        val = exif.get(key)
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif val:
+            return True
+    return False
+
+
 def _build_exiftool_cmd(src_spec, dst_tif=None):
     """Construye comando exiftool conservando `@drone-dji:*` como atributos."""
     cmd = ["exiftool", "-api", "Compact=Shorthand", "-overwrite_original", "-tagsfromfile", src_spec] + _EXIF_COPY_TAGS
@@ -313,6 +327,88 @@ def _build_exiftool_cmd(src_spec, dst_tif=None):
     else:
         cmd.extend(["-@", "-"])
     return cmd
+
+
+def stamp_is_verified(stamp_path: str) -> bool:
+    if not os.path.isfile(stamp_path):
+        return False
+    try:
+        with open(stamp_path, encoding="utf-8") as fh:
+            return fh.read().strip() == STAMP_VERIFIED_TOKEN
+    except OSError:
+        return False
+
+
+def remove_stamp(stamp_path: str) -> None:
+    try:
+        os.unlink(stamp_path)
+    except FileNotFoundError:
+        pass
+
+
+_stamp_is_verified = stamp_is_verified
+_remove_stamp = remove_stamp
+
+
+def find_incomplete_exif_tiffs(
+    pairs: list[tuple[str, str]],
+    *,
+    run_fn=None,
+) -> list[tuple[str, str]]:
+    """Devuelve `(src_path, dst_tif)` donde `dst_tif` carece de GPS o EXIF base que `src_path` sí posee."""
+    if not pairs:
+        return []
+
+    dst_tifs = [dst for _, dst in pairs]
+    dst_probed = read_exif_tags_batch(dst_tifs, _CORE_EXIF_TAGS, run_fn=run_fn)
+
+    candidates: list[tuple[str, str, bool, bool]] = []
+    for src_p, dst_p in pairs:
+        dst_ex = dst_probed.get(os.path.normpath(dst_p), {})
+        dst_has_gps = has_gps_coords(dst_ex)
+        dst_has_core = _has_core_exif(dst_ex)
+        if not dst_has_gps or not dst_has_core:
+            candidates.append((src_p, dst_p, dst_has_gps, dst_has_core))
+
+    if not candidates:
+        return []
+
+    cand_srcs = list(dict.fromkeys(src_p for src_p, _, _, _ in candidates))
+    src_probed = read_exif_tags_batch(cand_srcs, _CORE_EXIF_TAGS, run_fn=run_fn)
+
+    incomplete: list[tuple[str, str]] = []
+    for src_p, dst_p, dst_has_gps, dst_has_core in candidates:
+        src_ex = src_probed.get(os.path.normpath(src_p), {})
+        src_has_gps = has_gps_coords(src_ex)
+        src_has_core = _has_core_exif(src_ex)
+        if (not dst_has_gps and src_has_gps) or (not dst_has_core and src_has_core):
+            incomplete.append((src_p, dst_p))
+    return incomplete
+
+
+def _copy_exif_batch(src_dir: str, targets_by_ext: dict[str, list[str]]) -> None:
+    src_dir_escaped = src_dir.replace("%", "%%")
+    copied_pairs: list[tuple[str, str]] = []
+    for src_ext, dst_paths in sorted(targets_by_ext.items()):
+        if not dst_paths:
+            continue
+        cmd_prefix = _build_exiftool_cmd(os.path.join(src_dir_escaped, f"%f{src_ext}"))
+        run_exiftool_batch(
+            cmd_prefix,
+            dst_paths,
+            label=f"EXIF/GPS térmicos ({src_ext})",
+            run_fn=subprocess.run,
+        )
+        for dst in dst_paths:
+            copied_pairs.append((os.path.join(src_dir, f"{Path(dst).stem}{src_ext}"), dst))
+
+    still_incomplete = find_incomplete_exif_tiffs(copied_pairs, run_fn=subprocess.run)
+    if still_incomplete:
+        sample = ", ".join(os.path.basename(d) for _, d in still_incomplete[:5])
+        more = f" (+{len(still_incomplete) - 5} más)" if len(still_incomplete) > 5 else ""
+        raise RuntimeError(
+            f"verificación post-copia EXIF/GPS falló en {len(still_incomplete)} TIFF (ej.: {sample}{more})"
+        )
 
 
 def _discover_thermal_inputs(src_dir: str) -> list[str]:
@@ -403,7 +499,8 @@ def main():
     fail = 0
     done = 0
 
-    pendientes = []
+    pendientes: list[tuple[str, str, str]] = []
+    reused_pairs: list[tuple[str, str, str]] = []
     reused_by_ext: dict[str, list[str]] = {}
     for src in src_files:
         stem = Path(src).stem
@@ -416,36 +513,43 @@ def main():
                 ds = None
             if ds is not None:
                 skip += 1
+                reused_pairs.append((src, src_ext, dst))
                 reused_by_ext.setdefault(src_ext, []).append(dst)
                 ds = None
                 continue
             os.remove(dst)
-        pendientes.append((src, dst))
+        pendientes.append((src, src_ext, dst))
 
     stamp_path = os.path.join(dst_dir, ".rtk_xmp_v2")
-    backfill_ok = True
-    if reused_by_ext and not os.path.isfile(stamp_path):
-        total_reused = sum(len(v) for v in reused_by_ext.values())
-        print(f"🏷️  Actualizando XMP RTK en {total_reused} TIFF térmicos existentes …")
-        for src_ext, reused_paths in reused_by_ext.items():
+    stamp_exists = os.path.isfile(stamp_path)
+    stamp_verified = stamp_is_verified(stamp_path)
+    reused_to_backfill_by_ext: dict[str, list[str]] = {}
+    if reused_by_ext:
+        if not stamp_exists:
+            reused_to_backfill_by_ext = {ext: list(paths) for ext, paths in reused_by_ext.items()}
+        else:
             try:
-                r = subprocess.run(
-                    _build_exiftool_cmd(os.path.join(src_dir, f"%f{src_ext}")),
-                    input="\n".join(reused_paths),
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
+                incomplete_pairs = find_incomplete_exif_tiffs(
+                    [(src, dst) for src, _ext, dst in reused_pairs],
+                    run_fn=subprocess.run,
                 )
-                if r.returncode != 0:
-                    backfill_ok = False
-                    print(f"  ⚠ No se pudo actualizar XMP RTK en existentes ({src_ext}): {r.stderr[:250]}")
-            except Exception as exc:
-                backfill_ok = False
-                print(f"  ⚠ No se pudo actualizar XMP RTK en existentes ({src_ext}): {exc}")
+            except RuntimeError as exc:
+                print(f"❌ ERROR verificando EXIF/GPS en TIFF térmicos reutilizados: {exc}")
+                remove_stamp(stamp_path)
+                sys.exit(1)
+            if incomplete_pairs:
+                ext_by_dst = {dst: ext for _src, ext, dst in reused_pairs}
+                for _src, dst in incomplete_pairs:
+                    reused_to_backfill_by_ext.setdefault(ext_by_dst[dst], []).append(dst)
 
+    if pendientes or reused_to_backfill_by_ext:
+        remove_stamp(stamp_path)
+        stamp_verified = False
+
+    converted_by_ext: dict[str, list[str]] = {}
     with ThreadPoolExecutor(max_workers=NPROCS) as pool:
         futuros = {}
-        for src, dst in pendientes:
+        for src, src_ext, dst in pendientes:
             if backend == BACKEND_DJI_DIRP:
                 fut = pool.submit(
                     convert_one,
@@ -460,12 +564,14 @@ def main():
                 fut = pool.submit(convert_one_flir, src, dst)
             else:
                 fut = pool.submit(convert_one_radiometric_tiff, src, dst)
-            futuros[fut] = src
+            futuros[fut] = (src, src_ext, dst)
 
         for fut in as_completed(futuros):
             done += 1
+            _src, src_ext, dst = futuros[fut]
             if fut.result():
                 ok += 1
+                converted_by_ext.setdefault(src_ext, []).append(dst)
             else:
                 fail += 1
             if done % 100 == 0:
@@ -478,10 +584,28 @@ def main():
     print(f"   Directorio: {os.path.abspath(dst_dir)}/")
 
     if fail > 0:
+        remove_stamp(stamp_path)
         sys.exit(1)
-    if backfill_ok:
+
+    to_copy_by_ext: dict[str, list[str]] = {}
+    for ext in sorted(set(converted_by_ext) | set(reused_to_backfill_by_ext)):
+        merged = sorted(set(converted_by_ext.get(ext, ())) | set(reused_to_backfill_by_ext.get(ext, ())))
+        if merged:
+            to_copy_by_ext[ext] = merged
+
+    if to_copy_by_ext:
+        total_to_copy = sum(len(v) for v in to_copy_by_ext.values())
+        print(f"🏷️  Copiando EXIF/GPS/XMP en lote a {total_to_copy} TIFF térmicos …")
+        try:
+            _copy_exif_batch(src_dir, to_copy_by_ext)
+        except Exception as exc:
+            print(f"❌ ERROR copiando EXIF/GPS/XMP: {exc}")
+            remove_stamp(stamp_path)
+            sys.exit(1)
+
+    if (ok > 0 or skip > 0) and not stamp_verified:
         with open(stamp_path, "w", encoding="utf-8") as fh:
-            fh.write("v2\n")
+            fh.write(f"{STAMP_VERIFIED_TOKEN}\n")
 
 
 if __name__ == "__main__":

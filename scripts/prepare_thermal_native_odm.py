@@ -29,6 +29,7 @@ import glob
 import json
 import math
 import os
+from pathlib import Path
 import shutil
 from statistics import median
 import subprocess
@@ -73,10 +74,14 @@ from core.thermal_sensors import (  # noqa: E402
 )
 from hardware import safe_concurrency  # noqa: E402
 from odm_staging import (  # noqa: E402
+    _warn_partial_gps,
     enlazar_o_copiar,
     escribir_geo_txt,
     escribir_thermal_camera_seed,
+    has_gps_coords,
+    read_exif_tags_batch,
     recolectar_exif,
+    run_exiftool_batch,
 )
 
 _override = os.environ.get("MAX_CONCURRENCY")
@@ -87,6 +92,20 @@ NPROCS = safe_concurrency(2, override=int(_override) if _override else None)
 # 23315 = -40.00 °C, 65535 = +382.20 °C.
 THERMAL_K100_MIN = 23315
 THERMAL_K100_MAX = 65535
+
+_THERMAL_ODM_EXIF_TAGS = (
+    "-gps:all",
+    "-xmp-drone-dji:all",
+    "-GimbalYawDegree",
+    "-GimbalPitchDegree",
+    "-GimbalRollDegree",
+    "-FlightYawDegree",
+    "-FlightPitchDegree",
+    "-FlightRollDegree",
+    "-Make=DJI",
+    "-Model=ZH20T",
+    "-XMP-Camera:BandName=LWIR",
+)
 
 _ODM_ARTIFACT_DIRS = (
     "opensfm",
@@ -616,43 +635,175 @@ def _prepare_dji_dirp(
 
     # ── 2. EXIF/XMP: copiar GPS/gimbal de la fuente + forzar tags de banda ──
     print("  Etiquetando EXIF/XMP (GPS + Make=DJI/Model=ZH20T + Camera:BandName=LWIR) …")
-    src_pattern = os.path.join(src_dir, "%f.%e")
-    result = subprocess.run(
-        [
-            "exiftool",
-            "-config",
-            EXIFTOOL_CONFIG,
-            "-api",
-            "Compact=Shorthand",
-            "-overwrite_original",
-            "-tagsfromfile",
-            src_pattern,
-            "-gps:all",
-            "-xmp-drone-dji:all",
-            "-GimbalYawDegree",
-            "-GimbalPitchDegree",
-            "-GimbalRollDegree",
-            "-FlightYawDegree",
-            "-FlightPitchDegree",
-            "-FlightRollDegree",
-            "-Make=DJI",
-            "-Model=ZH20T",
-            "-XMP-Camera:BandName=LWIR",
-            "-@",
-            "-",
-        ],
-        input="\n".join(dst_files),
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        print(f"❌ ERROR etiquetando EXIF/XMP: {result.stderr[:500]}")
+    src_pattern = os.path.join(src_dir.replace("%", "%%"), "%f.%e")
+    try:
+        run_exiftool_batch(
+            [
+                "exiftool",
+                "-config",
+                EXIFTOOL_CONFIG,
+                "-api",
+                "Compact=Shorthand",
+                "-overwrite_original",
+                "-tagsfromfile",
+                src_pattern,
+                *_THERMAL_ODM_EXIF_TAGS,
+            ],
+            dst_files,
+            label="etiquetado EXIF/XMP térmico (dji_dirp)",
+            run_fn=subprocess.run,
+        )
+    except RuntimeError as exc:
+        print(f"❌ ERROR etiquetando EXIF/XMP: {exc}")
         sys.exit(1)
 
-    # ── 3. geo.txt y semilla opt-in estricta ───────────────────────────────
+    # ── 3. geo.txt, defensa en profundidad GPS y semilla opt-in estricta ──
     print("  Generando geo.txt …")
-    con_gps, _missing = escribir_geo_txt(dst_files, geo_txt, NPROCS, etiqueta="imágenes térmicas")
+    has_raw_dir = os.path.isdir(DATA_THERMAL)
+    con_gps, sin_gps = escribir_geo_txt(
+        dst_files,
+        geo_txt,
+        NPROCS,
+        etiqueta="imágenes térmicas",
+        warn_partial_gps=not has_raw_dir,
+    )
     registros_staged, _ = recolectar_exif(dst_files, geo_txt, NPROCS, etiqueta="imágenes térmicas")
+
+    if sin_gps > 0:
+        did_recover = False
+        dst_by_name = {os.path.basename(p): p for p in dst_files}
+        missing_dsts = [
+            dst_by_name[nombre]
+            for nombre, exif in registros_staged
+            if not has_gps_coords(exif) and nombre in dst_by_name
+        ]
+
+        raw_by_stem: dict[str, str] = {}
+        if has_raw_dir:
+            for fname in sorted(os.listdir(DATA_THERMAL)):
+                if fname.startswith("."):
+                    continue
+                fpath = os.path.join(DATA_THERMAL, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                low = fname.lower()
+                stem_l = os.path.splitext(low)[0]
+                if stem_l.endswith("_mask"):
+                    continue
+                if low.endswith((".jpg", ".jpeg", ".tif", ".tiff")):
+                    raw_by_stem.setdefault(Path(fname).stem, fpath)
+
+        matched_pairs = [
+            (raw_by_stem[Path(dst_p).stem], dst_p) for dst_p in missing_dsts if Path(dst_p).stem in raw_by_stem
+        ]
+        if matched_pairs:
+            raw_paths = [raw_p for raw_p, _ in matched_pairs]
+            try:
+                raw_exifs = read_exif_tags_batch(raw_paths, ["GPSLatitude", "GPSLongitude"], run_fn=subprocess.run)
+            except RuntimeError as exc:
+                print(f"❌ ERROR leyendo GPS de crudos en {DATA_THERMAL}: {exc}")
+                sys.exit(1)
+
+            recoverable = [
+                (raw_p, dst_p)
+                for raw_p, dst_p in matched_pairs
+                if has_gps_coords(raw_exifs.get(os.path.normpath(raw_p)))
+            ]
+            if recoverable:
+                print(
+                    f"  ⚠ {len(recoverable)}/{len(dst_files)} TIFF intermedios llegaron sin GPS aunque sus crudos "
+                    f"en {DATA_THERMAL} sí tienen GPS — recuperando EXIF/GPS/XMP desde crudos …"
+                )
+                _marcar_reconstruccion_odm_invalida(output_dir, len(recoverable), accion="recuperados con GPS")
+                rec_by_ext: dict[str, list[str]] = {}
+                for raw_p, dst_p in recoverable:
+                    rec_by_ext.setdefault(Path(raw_p).suffix, []).append(dst_p)
+                data_thermal_escaped = DATA_THERMAL.replace("%", "%%")
+                for raw_ext, rec_dsts in sorted(rec_by_ext.items()):
+                    try:
+                        run_exiftool_batch(
+                            [
+                                "exiftool",
+                                "-config",
+                                EXIFTOOL_CONFIG,
+                                "-api",
+                                "Compact=Shorthand",
+                                "-overwrite_original",
+                                "-tagsfromfile",
+                                os.path.join(data_thermal_escaped, f"%f{raw_ext}"),
+                                *_THERMAL_ODM_EXIF_TAGS,
+                            ],
+                            rec_dsts,
+                            label=f"recuperación EXIF/GPS desde crudos ({raw_ext})",
+                            run_fn=subprocess.run,
+                        )
+                    except RuntimeError as exc:
+                        print(f"❌ ERROR recuperando EXIF/GPS/XMP desde {DATA_THERMAL}: {exc}")
+                        sys.exit(1)
+
+                did_recover = True
+                con_gps, sin_gps = escribir_geo_txt(
+                    dst_files,
+                    geo_txt,
+                    NPROCS,
+                    etiqueta="imágenes térmicas",
+                    warn_partial_gps=True,
+                )
+                registros_staged, _ = recolectar_exif(dst_files, geo_txt, NPROCS, etiqueta="imágenes térmicas")
+                staged_by_name = {nombre: exif for nombre, exif in registros_staged}
+                still_missing = [
+                    os.path.basename(dst_p)
+                    for _, dst_p in recoverable
+                    if not has_gps_coords(staged_by_name.get(os.path.basename(dst_p)))
+                ]
+                if still_missing:
+                    sample = ", ".join(still_missing[:5])
+                    more = f" (+{len(still_missing) - 5} más)" if len(still_missing) > 5 else ""
+                    print(
+                        f"❌ ERROR: {len(still_missing)} TIFF térmicos siguen sin GPS tras recuperación "
+                        f"desde {DATA_THERMAL}: {sample}{more}"
+                    )
+                    sys.exit(1)
+
+        if not did_recover and has_raw_dir:
+            _warn_partial_gps(con_gps, sin_gps, "imágenes térmicas")
+
+        if sin_gps > 0:
+            remaining_missing = [
+                dst_by_name[nombre]
+                for nombre, exif in registros_staged
+                if not has_gps_coords(exif) and nombre in dst_by_name
+            ]
+            src_counterparts = [
+                os.path.join(src_dir, os.path.basename(dst_p))
+                for dst_p in remaining_missing
+                if os.path.isfile(os.path.join(src_dir, os.path.basename(dst_p)))
+            ]
+            if src_counterparts:
+                try:
+                    src_exifs = read_exif_tags_batch(
+                        src_counterparts, ["GPSLatitude", "GPSLongitude"], run_fn=subprocess.run
+                    )
+                except RuntimeError as exc:
+                    print(f"❌ ERROR verificando GPS en fuentes {src_dir}: {exc}")
+                    sys.exit(1)
+                lost_in_staging = [
+                    os.path.basename(sp)
+                    for sp in src_counterparts
+                    if has_gps_coords(src_exifs.get(os.path.normpath(sp)))
+                ]
+                if lost_in_staging:
+                    sample = ", ".join(lost_in_staging[:5])
+                    more = f" (+{len(lost_in_staging) - 5} más)" if len(lost_in_staging) > 5 else ""
+                    print(
+                        f"❌ ERROR: pérdida inesperada de GPS en staging térmico en "
+                        f"{len(lost_in_staging)} archivo(s) (la fuente en {src_dir} sí tiene GPS): {sample}{more}"
+                    )
+                    sys.exit(1)
+
+    if con_gps == 0:
+        print("  ⚠ Ningún TIFF térmico contiene coordenadas GPS válidas en EXIF.")
+
     med_rel_alt = _median_relative_alt(registros_staged)
 
     seed_written = False
@@ -783,25 +934,24 @@ def _prepare_flir_rjpeg(
 
     if para_etiquetar_lwir:
         print(f"  Etiquetando XMP-Camera:BandName=LWIR en {len(para_etiquetar_lwir)} copias independientes …")
-        r = subprocess.run(
-            [
-                "exiftool",
-                "-config",
-                EXIFTOOL_CONFIG,
-                "-overwrite_original",
-                "-XMP-Camera:BandName=LWIR",
-                "-@",
-                "-",
-            ],
-            input="\n".join(para_etiquetar_lwir),
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
+        try:
+            run_exiftool_batch(
+                [
+                    "exiftool",
+                    "-config",
+                    EXIFTOOL_CONFIG,
+                    "-overwrite_original",
+                    "-XMP-Camera:BandName=LWIR",
+                ],
+                para_etiquetar_lwir,
+                label="etiquetado BandName=LWIR (FLIR)",
+                run_fn=subprocess.run,
+            )
+        except RuntimeError as exc:
             for p in para_etiquetar_lwir:
                 if os.path.exists(p):
                     os.unlink(p)
-            print(f"❌ ERROR inyectando BandName=LWIR en FLIR R-JPEG: {r.stderr[:500]}")
+            print(f"❌ ERROR inyectando BandName=LWIR en FLIR R-JPEG: {exc}")
             sys.exit(1)
 
     print(
@@ -816,7 +966,14 @@ def _prepare_flir_rjpeg(
     )
 
     print("  Generando geo.txt …")
+    src_with_gps = sum(1 for _, ex in registros_src if has_gps_coords(ex))
     con_gps, _missing = escribir_geo_txt(dst_files, geo_txt, NPROCS, etiqueta="imágenes térmicas FLIR")
+    if con_gps < src_with_gps:
+        print(
+            f"❌ ERROR: pérdida inesperada de GPS en staging térmico "
+            f"({con_gps}/{src_with_gps} imágenes con GPS preservadas)"
+        )
+        sys.exit(1)
     if con_gps == 0:
         print("  ⚠ Ningún R-JPEG FLIR contiene coordenadas GPS válidas en EXIF.")
 
@@ -1074,44 +1231,33 @@ def _prepare_radiometric_tiff(
 
     # Etiquetar EXIF/XMP NUNCA copiando FocalLength crudo (Must fix #3)
     print("  Etiquetando EXIF/XMP (Make=DJI/Model=ZH20T + BandName=LWIR, sin FocalLength crudo) …")
-    src_pattern = os.path.join(src_dir, "%f.%e")
+    src_pattern = os.path.join(src_dir.replace("%", "%%"), "%f.%e")
     for f35_int, group_dsts in batch_groups.items():
         focal_args = ["-FocalLength="]
         if f35_int is not None:
             focal_args.append(f"-FocalLengthIn35mmFormat={f35_int}")
         else:
             focal_args.append("-FocalLengthIn35mmFormat=")
-        r = subprocess.run(
-            [
-                "exiftool",
-                "-config",
-                EXIFTOOL_CONFIG,
-                "-api",
-                "Compact=Shorthand",
-                "-overwrite_original",
-                "-tagsfromfile",
-                src_pattern,
-                "-gps:all",
-                "-xmp-drone-dji:all",
-                "-GimbalYawDegree",
-                "-GimbalPitchDegree",
-                "-GimbalRollDegree",
-                "-FlightYawDegree",
-                "-FlightPitchDegree",
-                "-FlightRollDegree",
-                "-Make=DJI",
-                "-Model=ZH20T",
-                "-XMP-Camera:BandName=LWIR",
-                *focal_args,
-                "-@",
-                "-",
-            ],
-            input="\n".join(group_dsts),
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            print(f"❌ ERROR etiquetando EXIF/XMP en TIFF radiométrico: {r.stderr[:500]}")
+        try:
+            run_exiftool_batch(
+                [
+                    "exiftool",
+                    "-config",
+                    EXIFTOOL_CONFIG,
+                    "-api",
+                    "Compact=Shorthand",
+                    "-overwrite_original",
+                    "-tagsfromfile",
+                    src_pattern,
+                    *_THERMAL_ODM_EXIF_TAGS,
+                    *focal_args,
+                ],
+                group_dsts,
+                label="etiquetado EXIF/XMP (TIFF radiométrico)",
+                run_fn=subprocess.run,
+            )
+        except RuntimeError as exc:
+            print(f"❌ ERROR etiquetando EXIF/XMP en TIFF radiométrico: {exc}")
             sys.exit(1)
 
     for src_one, dst_one, f35_int in renamed_items:
@@ -1120,39 +1266,37 @@ def _prepare_radiometric_tiff(
             focal_args.append(f"-FocalLengthIn35mmFormat={f35_int}")
         else:
             focal_args.append("-FocalLengthIn35mmFormat=")
-        r = subprocess.run(
-            [
-                "exiftool",
-                "-config",
-                EXIFTOOL_CONFIG,
-                "-api",
-                "Compact=Shorthand",
-                "-overwrite_original",
-                "-tagsfromfile",
-                src_one,
-                "-gps:all",
-                "-xmp-drone-dji:all",
-                "-GimbalYawDegree",
-                "-GimbalPitchDegree",
-                "-GimbalRollDegree",
-                "-FlightYawDegree",
-                "-FlightPitchDegree",
-                "-FlightRollDegree",
-                "-Make=DJI",
-                "-Model=ZH20T",
-                "-XMP-Camera:BandName=LWIR",
-                *focal_args,
-                dst_one,
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            print(f"❌ ERROR etiquetando EXIF/XMP en {dst_one}: {r.stderr[:500]}")
+        try:
+            run_exiftool_batch(
+                [
+                    "exiftool",
+                    "-config",
+                    EXIFTOOL_CONFIG,
+                    "-api",
+                    "Compact=Shorthand",
+                    "-overwrite_original",
+                    "-tagsfromfile",
+                    src_one.replace("%", "%%"),
+                    *_THERMAL_ODM_EXIF_TAGS,
+                    *focal_args,
+                ],
+                [dst_one],
+                label=f"etiquetado EXIF/XMP ({os.path.basename(dst_one)})",
+                run_fn=subprocess.run,
+            )
+        except RuntimeError as exc:
+            print(f"❌ ERROR etiquetando EXIF/XMP en {dst_one}: {exc}")
             sys.exit(1)
 
     print("  Generando geo.txt …")
+    src_with_gps = sum(1 for _, ex in registros_src_mapped if has_gps_coords(ex))
     con_gps, _missing = escribir_geo_txt(dst_files, geo_txt, NPROCS, etiqueta="TIFF térmicos")
+    if con_gps < src_with_gps:
+        print(
+            f"❌ ERROR: pérdida inesperada de GPS en staging térmico "
+            f"({con_gps}/{src_with_gps} imágenes con GPS preservadas)"
+        )
+        sys.exit(1)
     if con_gps == 0:
         print("  ⚠ Ningún TIFF térmico trae coordenadas GPS válidas (geo.txt sin posiciones).")
 

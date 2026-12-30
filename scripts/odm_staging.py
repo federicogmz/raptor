@@ -31,6 +31,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from statistics import median
+from typing import Optional
 
 _REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_DIR not in sys.path:
@@ -377,6 +378,164 @@ def _to_int(val):
     return int(round(num)) if num is not None else None
 
 
+def has_gps_coords(exif: Optional[dict]) -> bool:
+    """Devuelve True si `exif` contiene coordenadas GPSLatitude/GPSLongitude finitas."""
+    if not isinstance(exif, dict):
+        return False
+    return _to_float(exif.get("GPSLatitude")) is not None and _to_float(exif.get("GPSLongitude")) is not None
+
+
+def _cleanup_exiftool_tmps(paths: list[str]) -> None:
+    for p in paths:
+        tmp_p = f"{p}_exiftool_tmp"
+        if os.path.lexists(tmp_p):
+            try:
+                os.unlink(tmp_p)
+            except OSError:
+                pass
+
+
+def _decode_err_text(stderr, stdout) -> str:
+    raw = stderr if stderr else (stdout or "")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    return str(raw).strip()
+
+
+def run_exiftool_batch(
+    cmd_prefix: list[str],
+    targets: list[str],
+    *,
+    chunk_size: int = 100,
+    per_file_timeout: int = 6,
+    min_timeout: int = 180,
+    retries: int = 1,
+    label: str = "exiftool",
+    run_fn=None,
+) -> None:
+    """Ejecuta `exiftool` en lotes acotados con timeout proporcional, reintentos y limpieza de `_exiftool_tmp`."""
+    if not targets:
+        return
+
+    runner = run_fn if run_fn is not None else subprocess.run
+    cmd = list(cmd_prefix)
+    if len(cmd) < 2 or cmd[-2:] != ["-@", "-"]:
+        cmd.extend(["-@", "-"])
+
+    csize = max(1, int(chunk_size))
+    chunks = [targets[i : i + csize] for i in range(0, len(targets), csize)]
+    max_attempts = max(1, int(retries) + 1)
+
+    for chunk_idx, chunk in enumerate(chunks, start=1):
+        timeout = max(min_timeout, len(chunk) * per_file_timeout)
+        stdin_payload = "\n".join(chunk)
+        for attempt in range(1, max_attempts + 1):
+            try:
+                r = runner(
+                    cmd,
+                    input=stdin_payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except FileNotFoundError as exc:
+                _cleanup_exiftool_tmps(chunk)
+                raise RuntimeError(f"{label}: exiftool no encontrado ({exc})") from exc
+            except subprocess.TimeoutExpired as exc:
+                _cleanup_exiftool_tmps(chunk)
+                detail = f"timeout tras {timeout}s"
+                if attempt < max_attempts:
+                    print(
+                        f"  ⚠ {label} (lote {chunk_idx}/{len(chunks)}, {len(chunk)} archivo(s)): "
+                        f"{detail} — reintentando ({attempt}/{max_attempts - 1}) …"
+                    )
+                    continue
+                raise RuntimeError(
+                    f"{label} falló en lote {chunk_idx}/{len(chunks)} ({len(chunk)} archivo(s)): {detail}"
+                ) from exc
+
+            if r.returncode == 0:
+                break
+
+            _cleanup_exiftool_tmps(chunk)
+            err_text = _decode_err_text(r.stderr, r.stdout)
+            detail = f"exit {r.returncode}: {err_text[:400]}" if err_text else f"exit {r.returncode}"
+            if attempt < max_attempts:
+                print(
+                    f"  ⚠ {label} (lote {chunk_idx}/{len(chunks)}, {len(chunk)} archivo(s)): "
+                    f"{detail} — reintentando ({attempt}/{max_attempts - 1}) …"
+                )
+                continue
+            raise RuntimeError(f"{label} falló en lote {chunk_idx}/{len(chunks)} ({len(chunk)} archivo(s)): {detail}")
+
+
+def read_exif_tags_batch(
+    paths: list[str],
+    tags: list[str],
+    *,
+    chunk_size: int = 200,
+    min_timeout: int = 120,
+    per_file_timeout: int = 2,
+    run_fn=None,
+) -> dict[str, dict]:
+    """Lee etiquetas EXIF/XMP con `exiftool -j -n` en lotes y mapea `os.path.normpath(p) -> dict`."""
+    if not paths:
+        return {}
+
+    runner = run_fn if run_fn is not None else subprocess.run
+    tag_flags = [t if t.startswith("-") else f"-{t}" for t in tags]
+    cmd = ["exiftool", "-j", "-n", *tag_flags, "-@", "-"]
+    csize = max(1, int(chunk_size))
+    chunks = [paths[i : i + csize] for i in range(0, len(paths), csize)]
+    out: dict[str, dict] = {}
+
+    for chunk_idx, chunk in enumerate(chunks, start=1):
+        timeout = max(min_timeout, len(chunk) * per_file_timeout)
+        try:
+            r = runner(
+                cmd,
+                input="\n".join(chunk),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(
+                f"exiftool lectura EXIF falló en lote {chunk_idx}/{len(chunks)} ({len(chunk)} archivo(s)): {exc}"
+            ) from exc
+
+        if r.returncode != 0:
+            err_text = _decode_err_text(r.stderr, r.stdout)
+            detail = f"exit {r.returncode}: {err_text[:400]}" if err_text else f"exit {r.returncode}"
+            raise RuntimeError(
+                f"exiftool lectura EXIF falló en lote {chunk_idx}/{len(chunks)} ({len(chunk)} archivo(s)): {detail}"
+            )
+
+        try:
+            entries = json.loads(r.stdout)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise RuntimeError(f"exiftool devolvió JSON inválido en lote {chunk_idx}/{len(chunks)}: {exc}") from exc
+
+        if not isinstance(entries, list):
+            raise RuntimeError(f"exiftool devolvió respuesta JSON inesperada en lote {chunk_idx}/{len(chunks)}")
+
+        abs_to_norm = {os.path.abspath(p): os.path.normpath(p) for p in chunk}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sf = entry.get("SourceFile")
+            if not sf:
+                continue
+            sf_str = str(sf)
+            norm_sf = os.path.normpath(sf_str)
+            out[norm_sf] = entry
+            mapped_norm = abs_to_norm.get(os.path.abspath(sf_str))
+            if mapped_norm is not None:
+                out[mapped_norm] = entry
+
+    return out
+
+
 def _es_rtk_fix(exif):
     """True si la foto trae solución RTK FIX (`RtkFlag == 50`, o legado sin
     `RtkFlag` cuando `RtkStdLon`/`RtkStdLat` están presentes).
@@ -638,7 +797,22 @@ def recolectar_exif(rutas, geo_txt, nprocs, etiqueta="archivos", mrk_dir=None):
     return registros, stats
 
 
-def escribir_geo_txt(rutas, geo_txt, nprocs, etiqueta="archivos", mrk_dir=None):
+def _warn_partial_gps(con_gps: int, sin_gps: int, etiqueta: str) -> None:
+    if not sin_gps:
+        return
+    if con_gps > 0:
+        total_n = con_gps + sin_gps
+        all_pairs = total_n * (total_n - 1) // 2
+        print(
+            f"  ⚠ {sin_gps}/{total_n} {etiqueta} sin GPS (omitidos de geo.txt) — "
+            f"GPS parcial desactiva matching_gps_neighbors en OpenSfM "
+            f"(fallback O(N²) all-pairs: {all_pairs:,} pares)"
+        )
+    else:
+        print(f"  ⚠ {sin_gps} {etiqueta} sin GPS (omitidos de geo.txt)")
+
+
+def escribir_geo_txt(rutas, geo_txt, nprocs, etiqueta="archivos", mrk_dir=None, *, warn_partial_gps: bool = True):
     """Arma `geo.txt` leyendo EXIF de `rutas` con caché versionada, validación
     de `RtkFlag`, altitud elipsoidal uniforme (`AbsoluteAltitude` cuando todo
     el bloque la trae; `GPSAltitude` uniforme en caso contrario) y soporte
@@ -696,9 +870,9 @@ def escribir_geo_txt(rutas, geo_txt, nprocs, etiqueta="archivos", mrk_dir=None):
             con_rtk_float += 1
         lineas.append(f"{nombre}\t{lon}\t{lat}\t{alt}\t{yaw}\t{pitch}\t{roll}\t{h_acc:.5f}\t{v_acc:.5f}")
 
-    if sin_gps:
-        print(f"  ⚠ {sin_gps} {etiqueta} sin GPS (omitidos de geo.txt)")
     con_gps = len(lineas) - 1
+    if sin_gps and warn_partial_gps:
+        _warn_partial_gps(con_gps, sin_gps, etiqueta)
     if con_gps:
         msg = f"  precisión RTK FIX: {con_rtk_fix}/{con_gps} {etiqueta}"
         if con_rtk_float:
