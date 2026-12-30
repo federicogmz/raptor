@@ -27,11 +27,25 @@ reconstruction.json — el principio (huella real de cámara) no depende del
 sensor.
 """
 
-import os, json
+import json
+import os
+from pathlib import Path
+import sys
 import numpy as np
 from osgeo import gdal, ogr, osr
 from scipy import ndimage
 from scipy.spatial import ConvexHull
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gcp_utils import (  # noqa: E402
+    SENSOR_PROJECT_DIR,
+    project_vertical_provenance,
+    read_product_vertical_provenance,
+    vertical_sidecar_path,
+)
 
 gdal.UseExceptions()
 
@@ -391,6 +405,88 @@ NADIR_MAX_TILT_DEG = 30  # inclinación máxima (respecto a mirar derecho hacia
 # abajo) para considerar una foto "nadir".
 
 
+def _sensor_proj_dir_from_recon(recon_path: str | None) -> str | None:
+    if not recon_path:
+        return None
+    rdir = os.path.dirname(os.path.abspath(recon_path))
+    return os.path.dirname(rdir) if os.path.basename(rdir) == "opensfm" else rdir
+
+
+def _project_vertical_frame(proj_dir: str) -> tuple[bool, str, bool]:
+    """Devuelve `(gcp_applied, vertical_datum, is_unknown)` para un proyecto ODM."""
+    proj_p = Path(proj_dir)
+    sensor = {v: k for k, v in SENSOR_PROJECT_DIR.items()}.get(proj_p.name)
+    prov = project_vertical_provenance(proj_p, sensor)
+    vd = str(prov.get("vertical_datum") or "unknown")
+    return bool(prov["gcp_applied"]), vd, (vd == "unknown")
+
+
+def _dsm_vertical_frame(eff: str, rgb_proj: str) -> tuple[bool, str, bool]:
+    """Devuelve `(gcp_applied, vertical_datum, is_unknown)` para el DSM candidato `eff`."""
+    if eff:
+        side = vertical_sidecar_path(eff)
+        if side.exists() or side.is_symlink():
+            prov = read_product_vertical_provenance(eff)
+            vd = str(prov.get("vertical_datum") or "unknown")
+            is_unk = prov.get("state") == "unknown" or vd == "unknown"
+            return bool(prov["gcp_applied"]), vd, is_unk
+        eff_dir = os.path.dirname(os.path.abspath(eff))
+        if os.path.basename(eff_dir) == "odm_dem":
+            return _project_vertical_frame(os.path.dirname(eff_dir))
+    return _project_vertical_frame(rgb_proj)
+
+
+def _vertical_frames_match(f1: tuple[bool, str, bool], f2: tuple[bool, str, bool]) -> bool:
+    return (not f1[2]) and (not f2[2]) and (f1[0] == f2[0]) and (f1[1] == f2[1])
+
+
+def _describe_vertical_frame(frame: tuple[bool, str, bool]) -> str:
+    gcp_app, vd, unk = frame
+    if unk:
+        return "procedencia desconocida"
+    return f"con GCP ({vd})" if gcp_app else "sin GCP (ellipsoidal)"
+
+
+def _resolve_dsm_for_sensor(recon_path: str | None, dsm_path: str | None) -> tuple[str, bool]:
+    """Devuelve `(effective_dsm_path, gcp_anchor_mismatch)` para `recon_path` (`M3`).
+
+    Compara tanto `gcp_applied` como `vertical_datum` (rechazando estados `unknown`/
+    `publishing`) entre el sidecar `.vertical.json` del DSM candidato (con respaldo a
+    `.raptor_gcp_used.json` / `gcp_list.txt`) y el sensor actual.
+    """
+    eff = dsm_path or ""
+    cur_proj = _sensor_proj_dir_from_recon(recon_path)
+    if not cur_proj:
+        return eff, False
+    has_sidecar = bool(eff) and (vertical_sidecar_path(eff).exists() or vertical_sidecar_path(eff).is_symlink())
+    if os.path.basename(cur_proj) == "rgb_odm" and not has_sidecar:
+        return eff, False
+    proc_root = os.path.dirname(cur_proj)
+    rgb_proj = os.path.join(proc_root, "rgb_odm")
+    if not os.path.exists(rgb_proj):
+        cand_rgb = _sensor_proj_dir_from_recon(RGB_RECON)
+        if cand_rgb and os.path.basename(cand_rgb) == "rgb_odm":
+            rgb_proj = cand_rgb
+    dsm_frame = _dsm_vertical_frame(eff, rgb_proj)
+    cur_frame = _project_vertical_frame(cur_proj)
+    if _vertical_frames_match(dsm_frame, cur_frame):
+        return eff, False
+    own_dsm = (
+        _thnat_dsm_path()
+        if os.path.basename(cur_proj) == "thermal_native_odm" and THNAT_DSM_PATH != _DEFAULT_THNAT_DSM_PATH
+        else os.path.join(cur_proj, "odm_dem", "dsm.tif")
+    )
+    fallback_dsm = own_dsm if (own_dsm and os.path.isfile(own_dsm)) else ""
+    destino = f"DSM propio ({fallback_dsm})" if fallback_dsm else "nube dispersa OpenSfM"
+    print(
+        f"  ⚠ {os.path.basename(cur_proj)}: marco vertical distinto del DSM externo "
+        f"(DSM={_describe_vertical_frame(dsm_frame)}, "
+        f"{os.path.basename(cur_proj)}={_describe_vertical_frame(cur_frame)}) "
+        f"— omitiendo DSM externo ({eff or DSM_PATH}); usando {destino}"
+    )
+    return fallback_dsm, True
+
+
 def _rgb_camera_overlap(gt, W, H, recon_path=None, proj_wkt=None):
     """Mapas de solape de cámaras (nº de fotos cuya huella en el suelo cubre
     cada celda) — YA NO lo usa el recorte de bordes (ver _footprint_hull_mask
@@ -450,15 +546,21 @@ def _rgb_camera_overlap(gt, W, H, recon_path=None, proj_wkt=None):
 
     z_local = None
     z_bands = np.array([0.0])
+    eff_dsm, gcp_mismatch = _resolve_dsm_for_sensor(recon_path, DSM_PATH)
     dsm_src = None
     using_thnat_dsm = False
-    if os.path.isfile(DSM_PATH):
-        dsm_src = DSM_PATH
-    else:
+    if eff_dsm and os.path.isfile(eff_dsm):
+        dsm_src = eff_dsm
+    elif not gcp_mismatch:
         thnat_dsm = _thnat_dsm_path()
         if os.path.isfile(thnat_dsm):
-            dsm_src = thnat_dsm
-            using_thnat_dsm = True
+            th_proj = os.path.dirname(os.path.dirname(os.path.abspath(thnat_dsm)))
+            cur_proj = _sensor_proj_dir_from_recon(recon_path)
+            if not cur_proj or _vertical_frames_match(
+                _project_vertical_frame(cur_proj), _project_vertical_frame(th_proj)
+            ):
+                dsm_src = thnat_dsm
+                using_thnat_dsm = True
 
     if dsm_src is not None:
         dd = gdal.Open(dsm_src)
@@ -582,8 +684,11 @@ def _reference_agl_m(dsm_path=DSM_PATH, recon_path=None):
          THNAT_RECON): median(camera_z) - median(sparse_points_z).
       3. median_relative_altitude_m desde .raptor_thermal_meta.json.
       4. None (el caller cae a AGL_TIPICO_M = 80.0 m)."""
-    for ref_recon in (RGB_RECON, MS_RECON):
-        if not os.path.isfile(ref_recon) or not os.path.isfile(dsm_path):
+    target_recon = recon_path if recon_path is not None else _thnat_recon_path()
+    eff_dsm, gcp_mismatch = _resolve_dsm_for_sensor(target_recon, dsm_path)
+    ref_candidates = (target_recon,) if gcp_mismatch else (RGB_RECON, MS_RECON)
+    for ref_recon in ref_candidates:
+        if not ref_recon or not os.path.isfile(ref_recon) or not eff_dsm or not os.path.isfile(eff_dsm):
             continue
         try:
             with open(ref_recon) as f:
@@ -593,7 +698,7 @@ def _reference_agl_m(dsm_path=DSM_PATH, recon_path=None):
                 continue
             all_Cz = [float(_shot_center(shot)[2]) for shot in rec["shots"].values()]
             cam_z_median = float(np.median(all_Cz))
-            dd = gdal.Open(dsm_path)
+            dd = gdal.Open(eff_dsm)
             zarr = dd.GetRasterBand(1).ReadAsArray()
             dd = None
             zvalid = zarr[np.isfinite(zarr) & (zarr > -500)]
@@ -604,7 +709,6 @@ def _reference_agl_m(dsm_path=DSM_PATH, recon_path=None):
                 return cam_z_median - float(np.median(zvalid))
         except Exception:
             continue
-    target_recon = recon_path if recon_path is not None else _thnat_recon_path()
     agl_sparse = _estimate_agl_from_reconstruction(target_recon)
     if agl_sparse is not None:
         print(f"  AGL estimado desde nube dispersa OpenSfM: {agl_sparse:.1f} m")
@@ -736,8 +840,9 @@ def _footprint_hull_mask(
     all_C = np.array(all_C)
     cam_z_median = float(np.median(all_Cz))
     z_ref = None
-    if os.path.isfile(dsm_path):
-        dd = gdal.Open(dsm_path)
+    eff_dsm, _gcp_mismatch = _resolve_dsm_for_sensor(recon_path, dsm_path)
+    if eff_dsm and os.path.isfile(eff_dsm):
+        dd = gdal.Open(eff_dsm)
         zarr = dd.GetRasterBand(1).ReadAsArray()
         dd = None
         zvalid = zarr[np.isfinite(zarr) & (zarr > -500)]
@@ -1319,13 +1424,30 @@ def trim_dsm():
     )
 
     out = np.where(valid, z, np.nan).astype(np.float32)
-    drv = gdal.GetDriverByName("GTiff")
-    o = drv.Create(DSM_PATH, W, H, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_NEEDED"])
-    o.SetGeoTransform(gt)
-    o.SetProjection(proj)
-    o.GetRasterBand(1).WriteArray(out)
-    o.GetRasterBand(1).SetNoDataValue(float("nan"))
+    os.makedirs(os.path.dirname(DSM_PATH) or ".", exist_ok=True)
+    tmp_dsm = f"{DSM_PATH}.tmp.{os.getpid()}.tif"
     o = None
+    try:
+        drv = gdal.GetDriverByName("GTiff")
+        o = drv.Create(tmp_dsm, W, H, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_NEEDED"])
+        o.SetGeoTransform(gt)
+        o.SetProjection(proj)
+        o.GetRasterBand(1).WriteArray(out)
+        o.GetRasterBand(1).SetNoDataValue(float("nan"))
+        o.FlushCache()
+        o = None
+        try:
+            os.chmod(tmp_dsm, 0o666)
+        except OSError:
+            pass
+        os.replace(tmp_dsm, DSM_PATH)
+    finally:
+        o = None
+        if os.path.exists(tmp_dsm):
+            try:
+                os.unlink(tmp_dsm)
+            except OSError:
+                pass
     print(f"✅ {DSM_PATH}")
 
 

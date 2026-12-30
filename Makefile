@@ -299,7 +299,7 @@ clean-all: clean
 	rm -rf $(TIFF_DIR) $(TIFF_DENOISED_DIR)
 	rm -rf $(TILES_DIR)/rgb $(TILES_DIR)/thermal $(TILES_DIR)/hillshade $(TILES_DIR)/ndvi $(TILES_DIR)/gndvi $(TILES_DIR)/ndre
 	rm -f $(TILES_DIR)/bounds.json
-	rm -f $(OUTPUTS)/*.tif $(OUTPUTS)/*.aux.xml $(OUTPUTS)/*.copc.laz
+	rm -f $(OUTPUTS)/*.tif $(OUTPUTS)/*.aux.xml $(OUTPUTS)/*.copc.laz $(OUTPUTS)/gcp_summary.json $(OUTPUTS)/ground_control_points.geojson $(OUTPUTS)/*.vertical.json
 	rm -rf $(OUTPUTS)/indices
 	rm -rf $(LOG_DIR)
 	@echo "✅ Repo limpio. Procesar misión nueva con:"

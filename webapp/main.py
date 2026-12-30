@@ -25,9 +25,11 @@ Uso:
 """
 
 import asyncio
+import collections
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -36,8 +38,10 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Body, FastAPI, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.params import Param as _FastAPIParam
+from pydantic.fields import FieldInfo as _PydanticFieldInfo
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -63,6 +67,16 @@ from hardware import estimate_message  # noqa: E402 — mensaje de calidad del f
 from hardware import preset as hw_preset  # noqa: E402 — valida el nombre del preset
 from export_products import CATALOG as EXPORT_CATALOG  # noqa: E402 — misma fuente que export_products.py
 from export_products import parse_vertical_datum  # noqa: E402
+from gcp_utils import (  # noqa: E402 — SSOT validación/resumen/guardas GCP
+    MAX_GCP_BYTES,
+    VALID_VERTICAL_DATUMS,
+    inspect_vertical_products,
+    load_gcp_summary,
+    normalize_on_insufficient,
+    normalize_vertical_datum,
+    validate_gcp_for_mission,
+    validate_gcp_text,
+)
 from source_filter import iter_source_files  # noqa: E402 — misma poda que setup-data*.sh
 
 _DEFAULT_APP_DIR = "/app" if Path("/app/geovisor").is_dir() else str(Path(__file__).resolve().parent.parent)
@@ -87,6 +101,7 @@ EXPORT_PRODUCTS = (
     "confidence",
     "area",
     "flight_path",
+    "gcps",
     "situation",
     "pointclouds",
 )
@@ -625,6 +640,229 @@ def _odm_projects(mission_dir: Path):
     return found
 
 
+# ── Puntos de control terrestre (GCP) por misión ─────────────────────────
+# Se almacenan en `raw/gcp_list.txt` y `raw/gcp_meta.json`, fuera de
+# `raw/rgb_thermal/` y `raw/multispectral/` para que el escaneo de fotos
+# nunca los mezcle ni los cuente como imágenes.
+def _gcp_paths(mission_dir: Path) -> tuple[Path, Path]:
+    raw_dir = mission_dir / "raw"
+    return raw_dir / "gcp_list.txt", raw_dir / "gcp_meta.json"
+
+
+def _read_gcp_vertical_datum(mission_dir: Path) -> str:
+    _gcp_path, meta_path = _gcp_paths(mission_dir)
+    if not meta_path.is_file():
+        return "unspecified"
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return normalize_vertical_datum(data.get("vertical_datum"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return "unspecified"
+
+
+def _disambiguate_sensor_paths(full_paths: list[Path], root_dir: Path) -> tuple[list[str], Path | None]:
+    """Desambigua colisiones de basename entre subcarpetas (`<prefijo>__<base>`),
+    con la misma regla que `docker/setup-data.sh`, y devuelve el directorio común
+    cuando todos los archivos sin colisión comparten carpeta (para verificar píxeles)."""
+    if not full_paths:
+        return [], None
+    ordered = sorted(full_paths, key=lambda p: str(p))
+    counts = collections.Counter(p.name for p in ordered)
+    used = {b for b, c in counts.items() if c == 1}
+    abs_root = os.path.abspath(str(root_dir))
+    real_root = os.path.realpath(str(root_dir))
+    names: list[str] = []
+    has_collision = False
+    for p in ordered:
+        base = p.name
+        if counts[base] == 1:
+            names.append(base)
+        else:
+            has_collision = True
+            parent_abs = os.path.abspath(str(p.parent))
+            rel_dir = os.path.relpath(parent_abs, abs_root)
+            if rel_dir.startswith(".."):
+                rel_dir = os.path.relpath(os.path.realpath(parent_abs), real_root)
+            if rel_dir in ("", ".") or rel_dir.startswith(".."):
+                prefix = "root"
+            else:
+                norm_rel = rel_dir.replace("\\", "/").replace("/", "_")
+                prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", norm_rel).strip("._") or "sub"
+            cand = f"{prefix}__{base}"
+            idx = 2
+            while cand in used:
+                cand = f"{prefix}_{idx}__{base}"
+                idx += 1
+            used.add(cand)
+            names.append(cand)
+    common_dir: Path | None = None
+    if not has_collision:
+        parents = {p.parent for p in ordered}
+        if len(parents) == 1:
+            common_dir = next(iter(parents))
+    return names, common_dir
+
+
+def _mission_sensor_files(
+    mission_dir: Path, include_ms: bool = True, include_dband: bool = True
+) -> tuple[dict[str, list[str]], dict[str, Path]]:
+    """Lista los archivos fuente de cada sensor activo de la misión aplicando las
+    mismas reglas de poda y clasificación que `source_filter.py` y `classify_files()`."""
+    rgb_paths: list[Path] = []
+    thermal_paths: list[Path] = []
+    ms_paths: list[Path] = []
+    dband_paths: list[Path] = []
+
+    rt_dir = mission_dir / "raw" / "rgb_thermal"
+    if rt_dir.exists():
+        check_non_dirp = thermal_sensors.non_dirp_enabled()
+        for p_str in iter_source_files(rt_dir):
+            p = Path(p_str)
+            u = p.name.upper()
+            stem, dot, _ext = u.rpartition(".")
+            if dot and stem.endswith("_MASK"):
+                continue
+            if u.endswith(("_T.JPG", "_T.JPEG", "_T.TIF", "_T.TIFF")):
+                thermal_paths.append(p)
+            elif ("_MS_" in u and u.endswith((".TIF", ".TIFF"))) or u.endswith(("_D.JPG", "_D.JPEG")):
+                continue
+            elif u.endswith(("_V.JPG", "_V.JPEG", "_W.JPG", "_W.JPEG", "_Z.JPG", "_Z.JPEG")):
+                rgb_paths.append(p)
+            elif u.endswith((".JPG", ".JPEG", ".TIF", ".TIFF")):
+                if check_non_dirp and _is_thermal_cached(p_str):
+                    thermal_paths.append(p)
+                else:
+                    rgb_paths.append(p)
+            elif u.endswith(".PNG"):
+                rgb_paths.append(p)
+
+    ms_dir = mission_dir / "raw" / "multispectral"
+    if include_ms and ms_dir.exists():
+        for p_str in iter_source_files(ms_dir):
+            p = Path(p_str)
+            u = p.name.upper()
+            stem, dot, _ext = u.rpartition(".")
+            if dot and stem.endswith("_MASK"):
+                continue
+            if "_MS_" in u and u.endswith((".TIF", ".TIFF")):
+                ms_paths.append(p)
+            elif include_dband and u.endswith(("_D.JPG", "_D.JPEG")):
+                dband_paths.append(p)
+
+    sensor_files: dict[str, list[str]] = {}
+    sensor_dirs: dict[str, Path] = {}
+    for sensor, paths, root_dir in (
+        ("rgb", rgb_paths, rt_dir),
+        ("thermal", thermal_paths, rt_dir),
+        ("multispectral", ms_paths, ms_dir),
+        ("dband", dband_paths, ms_dir),
+    ):
+        if not paths:
+            continue
+        names, common_dir = _disambiguate_sensor_paths(paths, root_dir)
+        sensor_files[sensor] = names
+        if common_dir is not None:
+            sensor_dirs[sensor] = common_dir
+    return sensor_files, sensor_dirs
+
+
+def _serialize_gcp_validation(raw_val: dict) -> dict:
+    """Compacta el reporte de `validate_gcp_for_mission()` para respuestas JSON."""
+    parsed = raw_val.get("parsed") or {}
+    sensors_compact = {}
+    for s, ev in (raw_val.get("sensors") or {}).items():
+        sensors_compact[s] = {
+            "sensor": ev.get("sensor", s),
+            "status": ev.get("status"),
+            "can_include": bool(ev.get("can_include")),
+            "errors": list(ev.get("errors") or []),
+            "warnings": list(ev.get("warnings") or []),
+            "insufficient_reasons": list(ev.get("insufficient_reasons") or []),
+            "primary_band": ev.get("primary_band"),
+            "remapped": [list(pair) for pair in (ev.get("remapped") or [])],
+            "collisions": dict(ev.get("collisions") or {}),
+            "matched_observations": int(ev.get("matched_observations") or 0),
+            "matched_images_count": len(ev.get("matched_images") or []),
+            "unique_matched_points": int(ev.get("unique_matched_points") or 0),
+            "triangulable_points": int(ev.get("triangulable_points") or 0),
+            "single_obs_points": int(ev.get("single_obs_points") or 0),
+            "collinear": bool(ev.get("collinear")),
+            "eigenvalue_ratio": ev.get("eigenvalue_ratio"),
+        }
+    return {
+        "ok": bool(raw_val.get("ok")),
+        "syntax_ok": bool(raw_val.get("syntax_ok")),
+        "errors": list(raw_val.get("errors") or []),
+        "warnings": list(raw_val.get("warnings") or []),
+        "crs": raw_val.get("crs"),
+        "unique_points": int(parsed.get("unique_points") or 0),
+        "observations": int(parsed.get("observations") or 0),
+        "sensors": sensors_compact,
+        "ok_sensors": list(raw_val.get("ok_sensors") or []),
+        "insufficient_sensors": list(raw_val.get("insufficient_sensors") or []),
+        "includible_insufficient_sensors": list(raw_val.get("includible_insufficient_sensors") or []),
+        "non_includible_insufficient_sensors": list(raw_val.get("non_includible_insufficient_sensors") or []),
+        "error_sensors": list(raw_val.get("error_sensors") or []),
+        "none_sensors": list(raw_val.get("none_sensors") or []),
+        "unmatched_filenames": list(raw_val.get("unmatched_filenames") or []),
+        "total_matched_entries": int(raw_val.get("total_matched_entries") or 0),
+        "needs_decision": bool(raw_val.get("needs_decision")),
+        "can_force_include": bool(raw_val.get("can_force_include")),
+    }
+
+
+def _mission_gcp_status(mission_dir: Path, include_ms: bool = True, include_dband: bool = True) -> dict:
+    gcp_path, _meta_path = _gcp_paths(mission_dir)
+    attached = gcp_path.is_file()
+    vdatum = _read_gcp_vertical_datum(mission_dir)
+    validation = None
+    if attached:
+        sensor_files, sensor_dirs = _mission_sensor_files(
+            mission_dir, include_ms=include_ms, include_dband=include_dband
+        )
+        validation = _serialize_gcp_validation(
+            validate_gcp_for_mission(gcp_path, sensor_files, sensor_dirs=sensor_dirs)
+        )
+    summary = load_gcp_summary(mission_dir / "outputs")
+    vcheck = inspect_vertical_products(mission_dir / "outputs")
+    return {
+        "attached": attached,
+        "filename": "gcp_list.txt" if attached else None,
+        "vertical_datum": vdatum,
+        "validation": validation,
+        "summary": summary,
+        "blocks_geoid": vcheck["blocks_geoid"],
+        "blocks_geoid_reason": vcheck["reason"],
+        "blocked_products": vcheck["blocked_products"],
+    }
+
+
+def _gcp_summary_rmse_xyz(summary: dict | None) -> tuple[bool, float | None]:
+    if not isinstance(summary, dict) or not summary.get("enabled"):
+        return False, None
+    applied = summary.get("applied_sensors")
+    if not isinstance(applied, list) or not applied:
+        return False, None
+    sensors_map = summary.get("sensors")
+    if not isinstance(sensors_map, dict):
+        return True, None
+    first_sensor = "rgb" if "rgb" in applied else applied[0]
+    s_info = sensors_map.get(first_sensor)
+    if not isinstance(s_info, dict):
+        return True, None
+    rmse_obj = s_info.get("rmse") or s_info.get("rmse_m")
+    if isinstance(rmse_obj, dict) and rmse_obj.get("xyz") is not None:
+        try:
+            val = float(rmse_obj["xyz"])
+            if math.isfinite(val):
+                return True, val
+        except (TypeError, ValueError):
+            pass
+    return True, None
+
+
 # ── Landing + páginas estáticas de la webapp (no confundir con geovisor/) ──
 # index.html es un archivo estático que no cambia durante la vida del
 # proceso: se cachea en memoria contra su mtime (si el archivo se edita en
@@ -688,6 +926,8 @@ def list_missions():
             or (th_out.exists() and list(th_out.glob("*.tif")))
             or (th_prep.exists() and list(th_prep.glob("*.tif")))
         )
+        gcp_summary = load_gcp_summary(r.path / "outputs")
+        has_gcp, gcp_rmse_xyz_m = _gcp_summary_rmse_xyz(gcp_summary)
         out.append(
             {
                 "name": r.name,
@@ -695,6 +935,8 @@ def list_missions():
                 "has_processing": r.has_processing,
                 "has_tiles": r.has_tiles,
                 "has_thermal_converted": has_thermal_converted,
+                "has_gcp": has_gcp,
+                "gcp_rmse_xyz_m": gcp_rmse_xyz_m,
                 "ok": ok,
                 "mtime": mtime,
             }
@@ -756,7 +998,103 @@ def mission_status(mission: str):
         # Otras misiones en la misma zona: es lo único que habilita el
         # comparador Antes/Después en el geovisor (ver _related_missions).
         "related_missions": _related_missions(safe, mission_dir) if tiles_ready else [],
+        "gcp": _mission_gcp_status(mission_dir),
     }
+
+
+@app.post("/api/missions/{mission}/gcp")
+async def upload_gcp(
+    mission: str,
+    file: UploadFile = File(...),
+    vertical_datum: str = Form("unspecified"),
+):
+    """Sube y valida `gcp_list.txt` para una misión sin persistir archivos inválidos."""
+    try:
+        vdatum = normalize_vertical_datum(vertical_datum)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    async with _start_lock:
+        safe = sanitize_mission_name(mission)
+        if _state is not None and not _state.done and _state.mission_name == safe:
+            raise HTTPException(409, "No se puede modificar el archivo GCP mientras la misión está procesándose.")
+
+        def _read_bounded() -> bytes:
+            chunks: list[bytes] = []
+            total = 0
+            limit = MAX_GCP_BYTES + 1
+            while total < limit:
+                chunk = file.file.read(min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            return b"".join(chunks)
+
+        raw = await run_in_threadpool(_read_bounded)
+        if len(raw) > MAX_GCP_BYTES:
+            raise HTTPException(413, "El archivo gcp_list.txt supera el límite de 5 MiB.")
+        if b"\x00" in raw:
+            msg = "El archivo GCP contiene bytes nulos (\\x00); debe ser texto plano UTF-8."
+            return JSONResponse(status_code=400, content={"ok": False, "errors": [msg], "detail": msg})
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            msg = f"El archivo GCP no está codificado en UTF-8 válido: {exc}"
+            return JSONResponse(status_code=400, content={"ok": False, "errors": [msg], "detail": msg})
+
+        parsed = validate_gcp_text(text)
+        if not parsed["ok"]:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "errors": parsed["errors"], "detail": "; ".join(parsed["errors"])},
+            )
+
+        _safe, mission_dir = _mission_dir(mission, create=True)
+        gcp_path, meta_path = _gcp_paths(mission_dir)
+        _atomic_write_text(gcp_path, text)
+        _atomic_write_text(meta_path, json.dumps({"vertical_datum": vdatum}, ensure_ascii=False) + "\n")
+        return {"ok": True, "gcp": _mission_gcp_status(mission_dir)}
+
+
+@app.post("/api/missions/{mission}/gcp-datum")
+async def update_gcp_datum(mission: str, vertical_datum: str = Form(...)):
+    """Actualiza el datum vertical declarado (`unspecified|orthometric|ellipsoidal`) de un GCP adjunto."""
+    try:
+        vdatum = normalize_vertical_datum(vertical_datum)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    async with _start_lock:
+        safe, mission_dir = _mission_dir(mission, create=False)
+        if _state is not None and not _state.done and _state.mission_name == safe:
+            raise HTTPException(
+                409, "No se puede modificar el datum vertical GCP mientras la misión está procesándose."
+            )
+        gcp_path, meta_path = _gcp_paths(mission_dir)
+        if not mission_dir.is_dir() or not gcp_path.is_file():
+            raise HTTPException(404, "No hay un archivo gcp_list.txt adjunto en esta misión.")
+        _atomic_write_text(meta_path, json.dumps({"vertical_datum": vdatum}, ensure_ascii=False) + "\n")
+        return {"ok": True, "vertical_datum": vdatum}
+
+
+@app.delete("/api/missions/{mission}/gcp")
+async def delete_gcp(mission: str):
+    """Elimina `raw/gcp_list.txt` y `raw/gcp_meta.json` sin crear directorios inexistentes."""
+    async with _start_lock:
+        safe, mission_dir = _mission_dir(mission, create=False)
+        if _state is not None and not _state.done and _state.mission_name == safe:
+            raise HTTPException(409, "No se puede quitar el archivo GCP mientras la misión está procesándose.")
+        if not mission_dir.is_dir():
+            return {"ok": True, "deleted": False}
+        gcp_path, meta_path = _gcp_paths(mission_dir)
+        deleted = False
+        for p in (gcp_path, meta_path):
+            if p.exists() or p.is_symlink():
+                p.unlink()
+                if p == gcp_path:
+                    deleted = True
+        return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/missions/{mission}/thermal-tiffs-zip")
@@ -1032,7 +1370,15 @@ def _validate(mode, has_ms, uploads):
 
 
 def _validate_export(
-    mission_dir, export_dir, products, raster_fmt, vector_fmt, epsg, crear=True, vertical_datum="ellipsoidal"
+    mission_dir,
+    export_dir,
+    products,
+    raster_fmt,
+    vector_fmt,
+    epsg,
+    crear=True,
+    vertical_datum="ellipsoidal",
+    gcp_products="__use_products__",
 ):
     """Valida la configuración de entrega y devuelve (errores, dict EXPORT_*).
 
@@ -1100,7 +1446,16 @@ def _validate_export(
             errors.append(f"EPSG «{epsg}» no existe o no lo reconoce PROJ. Usa un código numérico válido, p. ej. 9377.")
 
     vdatum = (vertical_datum or "ellipsoidal").strip() or "ellipsoidal"
-    if vdatum.lower().startswith("geoid:"):
+    vdatum_low = vdatum.lower()
+    gcp_blocked_geoid = False
+    if mission_dir is not None and (vdatum_low == "egm96" or vdatum_low.startswith("geoid:")):
+        eff_gcp_products = products if gcp_products == "__use_products__" else gcp_products
+        vcheck = inspect_vertical_products(Path(mission_dir) / "outputs", products=eff_gcp_products)
+        if vcheck["blocks_geoid"]:
+            errors.append(vcheck["reason"])
+            gcp_blocked_geoid = True
+
+    if vdatum_low.startswith("geoid:"):
         raw_grid = vdatum[6:].strip()
         if raw_grid and not os.path.isfile(raw_grid):
             mapped = host_a_contenedor(raw_grid) or import_host_a_contenedor(raw_grid)
@@ -1111,16 +1466,17 @@ def _validate_export(
         else:
             vdatum = f"geoid:{raw_grid}"
     vdatum_env = vdatum
-    try:
-        parsed_vdatum = parse_vertical_datum(vdatum)
-        if parsed_vdatum["kind"] == "geoid":
-            vdatum_env = f"geoid:{os.path.abspath(parsed_vdatum['grid'])}"
-        elif parsed_vdatum["kind"] == "offset":
-            vdatum_env = f"offset:{parsed_vdatum['offset']}"
-        else:
-            vdatum_env = parsed_vdatum["label"]
-    except ValueError as exc:
-        errors.append(str(exc))
+    if not gcp_blocked_geoid:
+        try:
+            parsed_vdatum = parse_vertical_datum(vdatum)
+            if parsed_vdatum["kind"] == "geoid":
+                vdatum_env = f"geoid:{os.path.abspath(parsed_vdatum['grid'])}"
+            elif parsed_vdatum["kind"] == "offset":
+                vdatum_env = f"offset:{parsed_vdatum['offset']}"
+            else:
+                vdatum_env = parsed_vdatum["label"]
+        except ValueError as exc:
+            errors.append(str(exc))
 
     # Se prueba a escribir sobre el ancestro existente más cercano: con
     # crear=True es la carpeta destino misma (se crea acá); con crear=False es
@@ -1161,13 +1517,33 @@ def _parse_products(raw):
 
 
 @app.post("/api/missions/{mission}/check-export")
-def check_export(mission: str, export_dir: str = Form(""), export_epsg: str = Form("")):
+def check_export(
+    mission: str,
+    export_dir: str = Form(""),
+    export_products: Optional[str] = Form(None),
+    export_epsg: str = Form(""),
+    export_vertical_datum: str = Form("ellipsoidal"),
+):
     """Comprueba carpeta destino y EPSG sin arrancar nada, para poder avisar
     mientras el usuario escribe. El error típico es una ruta del host que no
     está montada dentro del contenedor: acá se ve al instante en vez de al
     final de una corrida de una hora."""
     _safe, mission_dir = _mission_dir(mission)
-    errors, env = _validate_export(mission_dir, export_dir.strip(), ["rgb"], "cog", "geojson", export_epsg, crear=False)
+    raw_export_products = _unwrap_form(export_products)
+    parsed_products = _parse_products(raw_export_products) if raw_export_products is not None else []
+    products_for_validation = parsed_products if parsed_products else ["rgb"]
+    gcp_products_for_check = parsed_products if parsed_products else None
+    errors, env = _validate_export(
+        mission_dir,
+        export_dir.strip(),
+        products_for_validation,
+        "cog",
+        "geojson",
+        export_epsg,
+        crear=False,
+        vertical_datum=export_vertical_datum,
+        gcp_products=gcp_products_for_check,
+    )
     resolved = env.get("EXPORT_HOST_DIR", "")
     nombre = None
     epsg = (export_epsg or "").strip().lower()
@@ -1212,11 +1588,31 @@ def export_options(mission: str):
     de algo que nunca se generó) y los mismos datos de carpeta/puerto que ya
     calculaba mission_status() para el formulario viejo."""
     _safe, mission_dir = _mission_dir(mission)
+    summary = load_gcp_summary(mission_dir / "outputs")
+    vcheck = inspect_vertical_products(mission_dir / "outputs", products=None)
+    gcp_vdatum = summary.get("vertical_datum") if isinstance(summary, dict) and summary.get("enabled") else None
+    if gcp_vdatum is None and vcheck["files"]:
+        gcp_datums = list(
+            dict.fromkeys(
+                str(p.get("vertical_datum") or "unknown")
+                for p in vcheck["files"].values()
+                if p.get("gcp_applied") or p.get("state") == "unknown"
+            )
+        )
+        if len(gcp_datums) == 1:
+            gcp_vdatum = gcp_datums[0]
+        elif len(gcp_datums) > 1:
+            gcp_vdatum = "mixed"
     return {
         "available_products": _available_export_products(mission_dir),
         "export_enabled": export_disponible(),
         "export_host_root": EXPORT_HOST_DIR,
         "default_export_dir": (os.path.join(EXPORT_HOST_DIR, _safe) if export_disponible() else ""),
+        "gcp_blocks_geoid": vcheck["blocks_geoid"],
+        "gcp_blocks_geoid_reason": vcheck["reason"],
+        "gcp_blocked_products": vcheck["blocked_products"],
+        "gcp_blocked_reasons": vcheck["reasons_by_product"],
+        "gcp_vertical_datum": gcp_vdatum,
     }
 
 
@@ -1391,14 +1787,85 @@ def quality_estimate(
         raise HTTPException(400, str(exc))
 
 
+def _unwrap_form(val):
+    if isinstance(val, (_FastAPIParam, _PydanticFieldInfo)):
+        return val.default
+    return val
+
+
 @app.post("/api/missions/{mission}/validate")
-def validate_mission(mission: str, mode: str = Form(...), has_multispectral: bool = Form(False)):
+def validate_mission(
+    mission: str,
+    mode: str = Form(...),
+    has_multispectral: bool = Form(False),
+    dband: bool = Form(False),
+    skip_odm: bool = Form(False),
+    gcp_vertical_datum: Optional[str] = Form(None),
+    gcp_on_insufficient: str = Form("ask"),
+):
+    dband = bool(_unwrap_form(dband))
+    skip_odm = bool(_unwrap_form(skip_odm))
+    gcp_vertical_datum = _unwrap_form(gcp_vertical_datum)
+    gcp_on_insufficient = _unwrap_form(gcp_on_insufficient)
+    try:
+        gcp_policy = normalize_on_insufficient(gcp_on_insufficient)
+        if gcp_vertical_datum is not None and gcp_vertical_datum.strip() != "":
+            normalize_vertical_datum(gcp_vertical_datum)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
     _safe, mission_dir = _mission_dir(mission)
     uploads = {
         k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
         for k in UPLOAD_KINDS
     }
-    errors = _validate(mode, has_multispectral, uploads)
+    norm_mode = normalize_mode(mode)
+    errors = _validate(norm_mode, has_multispectral, uploads)
+    gcp_path, _meta_path = _gcp_paths(mission_dir)
+    if gcp_path.is_file():
+        if norm_mode in ("2.5d", "thermal-convert"):
+            errors.append(
+                "Hay un archivo gcp_list.txt adjunto, pero los GCP solo aplican al modo 3D ODM. "
+                "Cambiá a 3D o quitá el archivo GCP."
+            )
+        elif norm_mode == "3d":
+            if skip_odm:
+                errors.append("No se puede reutilizar ODM previo cuando hay un archivo GCP adjunto.")
+            else:
+                sensor_files, sensor_dirs = _mission_sensor_files(
+                    mission_dir, include_ms=has_multispectral, include_dband=dband
+                )
+                raw_val = validate_gcp_for_mission(gcp_path, sensor_files, sensor_dirs=sensor_dirs)
+                val = _serialize_gcp_validation(raw_val)
+                if not raw_val["ok"]:
+                    errors.extend(raw_val["errors"])
+                elif raw_val["needs_decision"]:
+                    if gcp_policy == "ask":
+                        return {
+                            "ok": False,
+                            "errors": errors,
+                            "needs_gcp_decision": True,
+                            "can_force_include": bool(raw_val["can_force_include"]),
+                            "includible_insufficient_sensors": list(
+                                raw_val.get("includible_insufficient_sensors") or []
+                            ),
+                            "non_includible_insufficient_sensors": list(
+                                raw_val.get("non_includible_insufficient_sensors") or []
+                            ),
+                            "gcp_validation": val,
+                        }
+                    if gcp_policy == "include" and not raw_val["can_force_include"]:
+                        non_inc = raw_val.get("non_includible_insufficient_sensors") or []
+                        if non_inc:
+                            errors.append(
+                                f"No existen observaciones GCP utilizables para forzar inclusión en "
+                                f"[{', '.join(non_inc)}] (0 observaciones en banda primaria)."
+                            )
+                        else:
+                            errors.append(
+                                "No existen observaciones GCP utilizables en ningún sensor activo; "
+                                "no se puede forzar su inclusión."
+                            )
     return {"ok": not errors, "errors": errors}
 
 
@@ -1417,10 +1884,13 @@ async def start_mission(
     preset: str = Form("cartografico"),
     terreno: str = Form("escarpado"),
     subsample: int = Form(0),
+    skip_odm: bool = Form(False),
     thermal_emissivity: Optional[str] = Form(None),
     thermal_humidity: Optional[str] = Form(None),
     thermal_distance: Optional[str] = Form(None),
     thermal_reflection: Optional[str] = Form(None),
+    gcp_vertical_datum: Optional[str] = Form(None),
+    gcp_on_insufficient: str = Form("ask"),
 ):
     global _state
     async with _start_lock:
@@ -1436,6 +1906,20 @@ async def start_mission(
             )
         except ValueError as exc:
             raise HTTPException(400, f"Parámetros térmicos inválidos: {exc}")
+
+        skip_odm = bool(_unwrap_form(skip_odm))
+        gcp_vertical_datum = _unwrap_form(gcp_vertical_datum)
+        gcp_on_insufficient = _unwrap_form(gcp_on_insufficient)
+
+        try:
+            gcp_policy = normalize_on_insufficient(gcp_on_insufficient)
+            gcp_vdatum_override = (
+                normalize_vertical_datum(gcp_vertical_datum)
+                if (gcp_vertical_datum is not None and gcp_vertical_datum.strip() != "")
+                else None
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
 
         safe, mission_dir = _mission_dir(mission, create=True)
         uploads = {
@@ -1455,8 +1939,78 @@ async def start_mission(
             # Modo urgencia: procesar 1 de cada N fotos (ver scripts/subsample_photos.py).
             if subsample and not (2 <= subsample <= 10):
                 errors.append(f"Submuestreo inválido: {subsample} (tiene que ser 0, o un entero 2-10).")
+
+        gcp_path, gcp_meta_path = _gcp_paths(mission_dir)
+        active_gcp_file: Optional[str] = None
+        gcp_vdatum = gcp_vdatum_override if gcp_vdatum_override is not None else _read_gcp_vertical_datum(mission_dir)
+        gcp_decision_payload = None
+
+        if gcp_path.is_file():
+            if norm_mode in ("2.5d", "thermal-convert"):
+                errors.append(
+                    "Hay un archivo gcp_list.txt adjunto, pero los GCP solo aplican al modo 3D ODM. "
+                    "Cambiá a 3D o quitá el archivo GCP."
+                )
+            elif norm_mode == "3d":
+                if skip_odm:
+                    errors.append("No se puede reutilizar ODM previo cuando hay un archivo GCP adjunto.")
+                else:
+                    sensor_files, sensor_dirs = _mission_sensor_files(
+                        mission_dir, include_ms=has_multispectral, include_dband=dband
+                    )
+                    raw_val = validate_gcp_for_mission(gcp_path, sensor_files, sensor_dirs=sensor_dirs)
+                    val = _serialize_gcp_validation(raw_val)
+                    if not raw_val["ok"]:
+                        errors.extend(raw_val["errors"])
+                    elif raw_val["needs_decision"]:
+                        non_inc = list(raw_val.get("non_includible_insufficient_sensors") or [])
+                        inc = list(raw_val.get("includible_insufficient_sensors") or [])
+                        if gcp_policy == "include" and not raw_val["can_force_include"]:
+                            if non_inc:
+                                errors.append(
+                                    f"No existen observaciones GCP utilizables para forzar inclusión en "
+                                    f"[{', '.join(non_inc)}] (0 observaciones en banda primaria)."
+                                )
+                            else:
+                                errors.append(
+                                    "No existen observaciones GCP utilizables en ningún sensor activo; "
+                                    "no se puede forzar su inclusión."
+                                )
+                        elif gcp_policy == "ask":
+                            if raw_val["can_force_include"]:
+                                detail_msg = (
+                                    "Los GCP adjuntos tienen geometría insuficiente en al menos un sensor activo. "
+                                    "Elegí continuar sin esos GCP (solo RTK) o incluirlos igualmente."
+                                )
+                                if non_inc:
+                                    detail_msg += (
+                                        f" Nota: [{', '.join(non_inc)}] tiene 0 observaciones utilizables en banda "
+                                        "primaria y se omitirá siempre (solo RTK)."
+                                    )
+                            else:
+                                detail_msg = (
+                                    "No hay observaciones GCP utilizables para incluir en los sensores incompletos "
+                                    "(o ninguna imagen activa coincide). Solo podés continuar omitiéndolos (RTK) o cancelar."
+                                )
+                            gcp_decision_payload = {
+                                "needs_gcp_decision": True,
+                                "can_force_include": bool(raw_val["can_force_include"]),
+                                "includible_insufficient_sensors": inc,
+                                "non_includible_insufficient_sensors": non_inc,
+                                "gcp_validation": val,
+                                "detail": detail_msg,
+                            }
+                        else:
+                            active_gcp_file = str(gcp_path)
+                    else:
+                        active_gcp_file = str(gcp_path)
+
         if errors:
             raise HTTPException(400, " ".join(errors))
+        if gcp_decision_payload is not None:
+            return JSONResponse(status_code=409, content=gcp_decision_payload)
+        if active_gcp_file is not None and gcp_vdatum_override is not None:
+            _atomic_write_text(gcp_meta_path, json.dumps({"vertical_datum": gcp_vdatum}, ensure_ascii=False) + "\n")
 
         # Directorios de entrada
         source_dir = mission_dir / "raw" / "rgb_thermal"
@@ -1469,6 +2023,7 @@ async def start_mission(
             mode=norm_mode,
             source_dir=source_dir,
             ms_source_dir=ms_source_dir,
+            skip_odm=skip_odm,
             port=8080,
             progress_file=progress_file,
             export={},
@@ -1478,6 +2033,9 @@ async def start_mission(
             subsample=subsample,
             mission_name=safe,
             thermal_params=resolved_thermal,
+            gcp_file=active_gcp_file,
+            gcp_vertical_datum=gcp_vdatum,
+            gcp_on_insufficient=gcp_policy,
         )
         await run_obj.start()
         _state = RunState(

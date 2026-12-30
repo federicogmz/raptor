@@ -19,10 +19,20 @@ que no hace falta esperar ni a los otros sensores ni al resto de esta
 misión para tener la nube de puntos lista para abrir en QGIS/Potree.
 """
 
-import os, sys, shutil, subprocess
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gcp_utils import (  # noqa: E402
+    project_vertical_provenance,
+    publish_with_vertical,
+    vertical_sidecar_path,
+)
 from hardware import safe_concurrency  # noqa: E402
 
 PDAL_BIN = "/code/SuperBuild/install/bin/pdal"
@@ -60,11 +70,27 @@ def _pdal():
     return None
 
 
+def _sidecar_listo(dst):
+    side = vertical_sidecar_path(dst)
+    if not side.is_file():
+        return False
+    try:
+        with open(side, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("state") != "publishing"
+        and isinstance(data.get("gcp_applied"), bool)
+        and isinstance(data.get("vertical_datum"), str)
+    )
+
+
 def _al_dia(src, dst):
-    """True si `dst` ya existe y es al menos tan nuevo como `src` — evita
-    reconvertir en el pase de seguridad final lo que la exportación por
-    sensor ya dejó listo apenas terminó SU reconstrucción."""
-    return os.path.isfile(dst) and os.path.getmtime(dst) >= os.path.getmtime(src)
+    """True si `dst` ya existe, es al menos tan nuevo como `src` y su sidecar
+    `.vertical.json` está completo (ni faltante, ni corrupto, ni en `publishing`)."""
+    return os.path.isfile(dst) and os.path.getmtime(dst) >= os.path.getmtime(src) and _sidecar_listo(dst)
 
 
 def main():
@@ -95,19 +121,34 @@ def main():
         if not sys.argv[1:] and _al_dia(src, dst):
             print(f"  ✓ {dst}: ya al día, omitiendo")
             continue
-        pendientes.append((src, dst))
+        pendientes.append((sensor, src, dst))
 
     if not pendientes:
         print("  ⚠ No se encontró ninguna nube georreferenciada nueva para exportar")
         print("\n✅ 0 nube(s) de puntos exportada(s) en formato COPC")
         return
 
-    def _convertir(par):
-        src, dst = par
-        r = subprocess.run([pdal, "translate", src, dst, "--writer", "copc"], capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"  ❌ {src} → {dst}: {r.stderr[:400]}")
-            return False
+    def _convertir(item):
+        sensor, src, dst = item
+        tmp_dst = f"{dst}.tmp.{os.getpid()}.copc.laz"
+        try:
+            r = subprocess.run([pdal, "translate", src, tmp_dst, "--writer", "copc"], capture_output=True, text=True)
+            if r.returncode != 0 or not os.path.isfile(tmp_dst):
+                err_txt = r.stderr[:400] if r.returncode != 0 else "PDAL no generó el archivo temporal COPC"
+                print(f"  ❌ {src} → {dst}: {err_txt}")
+                return False
+            try:
+                os.chmod(tmp_dst, 0o666)
+            except OSError:
+                pass
+            proj_dir = Path(src).parent.parent
+            publish_with_vertical(tmp_dst, dst, project_vertical_provenance(proj_dir, sensor))
+        finally:
+            if os.path.exists(tmp_dst):
+                try:
+                    os.unlink(tmp_dst)
+                except OSError:
+                    pass
         print(f"  ✅ {dst} ({os.path.getsize(dst) / (1024 * 1024):.0f} MB, desde {src})")
         return True
 

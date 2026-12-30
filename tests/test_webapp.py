@@ -746,3 +746,547 @@ class TestClasificacionGeneral:
         }
         errs = M._validate("rgb", False, uploads)
         assert errs == [], f"No debería haber errores con fotos RGB estándar: {errs}"
+
+
+class TestWebappGcp:
+    """Endpoints, validación, decisión 409 y guardas geoidales M2 para GCP en webapp."""
+
+    def _gcp_valido_5pts(self):
+        imgs = [f"DJI_{i:04d}_V.JPG" for i in range(1, 6)]
+        pts = [
+            (466000, 708900, 1500),
+            (466100, 708900, 1502),
+            (466100, 709000, 1505),
+            (466000, 709000, 1501),
+            (466050, 708950, 1503),
+        ]
+        lines = ["EPSG:32618"]
+        for idx, (x, y, z) in enumerate(pts, start=1):
+            for j in range(3):
+                lines.append(f"{x} {y} {z} {10 + idx} {20 + j} {imgs[(idx + j) % len(imgs)]} P{idx}")
+        return ("\n".join(lines) + "\n").encode("utf-8"), imgs
+
+    def test_upload_gcp_valido_invalido_413_y_409_corriendo(self, app):
+        c, M, runs, montaje = app
+        contenido, imgs = self._gcp_valido_5pts()
+        _subir(runs, "mg1", "rgb_thermal", imgs)
+
+        # 413 > 5 MiB (no persiste)
+        r_big = c.post(
+            "/api/missions/mg1/gcp",
+            files={"file": ("gcp_list.txt", b"x" * (M.MAX_GCP_BYTES + 1), "text/plain")},
+        )
+        assert r_big.status_code == 413
+        assert not (runs / "mg1" / "raw" / "gcp_list.txt").exists()
+
+        # 400 binario con bytes nulos (no persiste)
+        r_bin = c.post(
+            "/api/missions/mg1/gcp",
+            files={"file": ("gcp_list.txt", b"EPSG:32618\n\x00\x01", "application/octet-stream")},
+        )
+        assert r_bin.status_code == 400
+        assert not (runs / "mg1" / "raw" / "gcp_list.txt").exists()
+
+        # 400 sintaxis/CRS inválido (no persiste)
+        r_bad = c.post(
+            "/api/missions/mg1/gcp",
+            files={"file": ("gcp_list.txt", b"WGS84\n466000 708900 1500 10 20 a.JPG\n", "text/plain")},
+        )
+        assert r_bad.status_code == 400
+        assert r_bad.json()["ok"] is False and r_bad.json()["errors"]
+        assert not (runs / "mg1" / "raw" / "gcp_list.txt").exists()
+
+        # Subida válida
+        r_ok = c.post(
+            "/api/missions/mg1/gcp",
+            data={"vertical_datum": "orthometric"},
+            files={"file": ("gcp_list.txt", contenido, "text/plain")},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        j = r_ok.json()
+        assert j["ok"] is True
+        assert j["gcp"]["attached"] is True
+        assert j["gcp"]["vertical_datum"] == "orthometric"
+        assert j["gcp"]["validation"]["ok_sensors"] == ["rgb"]
+
+        # 409 mientras la misión está corriendo
+        class _Falsa:
+            mission_name, done = "mg1", False
+
+        M._state = _Falsa()
+        try:
+            r_run = c.post(
+                "/api/missions/mg1/gcp",
+                files={"file": ("gcp_list.txt", contenido, "text/plain")},
+            )
+            assert r_run.status_code == 409
+            r_vd_run = c.post("/api/missions/mg1/gcp-datum", data={"vertical_datum": "ellipsoidal"})
+            assert r_vd_run.status_code == 409
+            r_del_run = c.delete("/api/missions/mg1/gcp")
+            assert r_del_run.status_code == 409
+        finally:
+            M._state = None
+
+    def test_gcp_datum_y_delete_sin_crear_mision(self, app):
+        c, M, runs, montaje = app
+        # DELETE en misión inexistente NO crea directorios
+        r_miss = c.delete("/api/missions/no_existe_gcp/gcp")
+        assert r_miss.status_code == 200
+        assert r_miss.json()["deleted"] is False
+        assert not (runs / "no_existe_gcp").exists()
+
+        # POST /gcp-datum sin archivo adjunto -> 404
+        assert (
+            c.post("/api/missions/no_existe_gcp/gcp-datum", data={"vertical_datum": "orthometric"}).status_code == 404
+        )
+
+        contenido, imgs = self._gcp_valido_5pts()
+        _subir(runs, "mg2", "rgb_thermal", imgs)
+        c.post("/api/missions/mg2/gcp", files={"file": ("gcp_list.txt", contenido, "text/plain")})
+
+        r_vd = c.post("/api/missions/mg2/gcp-datum", data={"vertical_datum": "ellipsoidal"})
+        assert r_vd.status_code == 200
+        assert r_vd.json()["vertical_datum"] == "ellipsoidal"
+
+        s = c.get("/api/missions/mg2/status").json()
+        assert s["gcp"]["attached"] is True
+        assert s["gcp"]["vertical_datum"] == "ellipsoidal"
+
+        r_del = c.delete("/api/missions/mg2/gcp")
+        assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+        assert not (runs / "mg2" / "raw" / "gcp_list.txt").exists()
+        assert not (runs / "mg2" / "raw" / "gcp_meta.json").exists()
+
+    def test_missions_y_status_exponen_resumen_gcp(self, app):
+        import json
+
+        c, M, runs, montaje = app
+        out = runs / "mg_list" / "outputs"
+        out.mkdir(parents=True)
+        (out / "dsm.tif").write_bytes(b"dsm")
+        (out / "dsm.tif.vertical.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "sensor": "rgb",
+                    "gcp_applied": True,
+                    "vertical_datum": "orthometric",
+                    "gcp_sha256": "abc123",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out / "gcp_summary.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "vertical_datum": "orthometric",
+                    "applied_sensors": ["rgb"],
+                    "sensors": {"rgb": {"applied": True, "rmse": {"xyz": 0.042}}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ms = c.get("/api/missions").json()["missions"]
+        row = next(x for x in ms if x["name"] == "mg_list")
+        assert row["has_gcp"] is True
+        assert row["gcp_rmse_xyz_m"] == pytest.approx(0.042)
+
+        st = c.get("/api/missions/mg_list/status").json()
+        assert st["gcp"]["blocks_geoid"] is True
+        assert st["gcp"]["blocked_products"] == ["dsm"]
+        assert st["gcp"]["summary"]["vertical_datum"] == "orthometric"
+
+    def test_validate_y_start_bloqueos_409_reintento_y_propagacion_pipeline_run(self, app, monkeypatch):
+        c, M, runs, montaje = app
+        _subir(runs, "mg3", "rgb_thermal", ["DJI_0001_V.JPG", "DJI_0002_V.JPG"])
+        # Solo 1 punto GCP -> geometría insuficiente (can_force_include=True)
+        gcp_insuff = (
+            b"EPSG:32618\n466000 708900 1500 10 20 DJI_0001_V.JPG P1\n466000 708900 1500 15 25 DJI_0002_V.JPG P1\n"
+        )
+        r_up = c.post(
+            "/api/missions/mg3/gcp",
+            data={"vertical_datum": "orthometric"},
+            files={"file": ("gcp_list.txt", gcp_insuff, "text/plain")},
+        )
+        assert r_up.status_code == 200
+
+        # /validate bloquea 2.5d y skip_odm
+        r_v25 = c.post("/api/missions/mg3/validate", data={"mode": "2.5d"})
+        assert r_v25.status_code == 200 and r_v25.json()["ok"] is False
+        r_vskip = c.post("/api/missions/mg3/validate", data={"mode": "3d", "skip_odm": "true"})
+        assert r_vskip.status_code == 200 and r_vskip.json()["ok"] is False
+
+        # /validate en 3d con ask devuelve needs_gcp_decision=True
+        r_vask = c.post("/api/missions/mg3/validate", data={"mode": "3d", "gcp_on_insufficient": "ask"}).json()
+        assert r_vask["ok"] is False and r_vask["needs_gcp_decision"] is True and r_vask["can_force_include"] is True
+
+        # /start bloquea 2.5d y skip_odm
+        assert c.post("/api/missions/mg3/start", data={"mode": "2.5d"}).status_code == 400
+        assert c.post("/api/missions/mg3/start", data={"mode": "3d", "skip_odm": "true"}).status_code == 400
+
+        # /start en 3d con ask -> 409 needs_gcp_decision
+        r_409 = c.post("/api/missions/mg3/start", data={"mode": "3d", "gcp_on_insufficient": "ask"})
+        assert r_409.status_code == 409
+        j409 = r_409.json()
+        assert j409["needs_gcp_decision"] is True and j409["can_force_include"] is True
+
+        # Reintento con skip e include propaga args a PipelineRun
+        captured = []
+        from core import runner
+
+        orig_init = runner.PipelineRun.__init__
+
+        def spy_init(self, *a, **kw):
+            captured.append(kw)
+            orig_init(self, *a, **kw)
+
+        async def fake_start(self):
+            self._proc = None
+
+        monkeypatch.setattr(runner.PipelineRun, "__init__", spy_init)
+        monkeypatch.setattr(runner.PipelineRun, "start", fake_start)
+        monkeypatch.setattr(M, "activate_mission", lambda d: None)
+
+        for policy in ("skip", "include"):
+            M._state = None
+            r_go = c.post(
+                "/api/missions/mg3/start",
+                data={"mode": "3d", "gcp_on_insufficient": policy, "gcp_vertical_datum": "orthometric"},
+            )
+            assert r_go.status_code == 200, r_go.text
+            assert captured[-1]["gcp_file"].endswith("gcp_list.txt")
+            assert captured[-1]["gcp_on_insufficient"] == policy
+            assert captured[-1]["gcp_vertical_datum"] == "orthometric"
+        M._state = None
+
+        # 0 matches + include -> 400 (no se puede forzar inclusión sin coincidencias)
+        gcp_zero = b"EPSG:32618\n466000 708900 1500 10 20 NO_EXISTE.JPG P1\n"
+        c.post("/api/missions/mg3/gcp", files={"file": ("gcp_list.txt", gcp_zero, "text/plain")})
+        r_z = c.post("/api/missions/mg3/start", data={"mode": "3d", "gcp_on_insufficient": "include"})
+        assert r_z.status_code == 400
+        assert "No existen observaciones GCP utilizables" in r_z.json()["detail"]
+
+    def test_export_options_y_check_export_bloqueo_geoidal_m2(self, app):
+        import json
+
+        c, M, runs, montaje = app
+        out = runs / "mg_exp" / "outputs"
+        out.mkdir(parents=True)
+        (out / "rgb_orthomosaic.tif").write_bytes(b"")
+        (out / "dsm.tif").write_bytes(b"dsm")
+        (out / "ground_control_points.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+
+        for vdatum, should_block in (("unspecified", True), ("orthometric", True), ("ellipsoidal", False)):
+            (out / "dsm.tif.vertical.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "sensor": "rgb",
+                        "gcp_applied": True,
+                        "vertical_datum": vdatum,
+                        "gcp_sha256": "abc123",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (out / "gcp_summary.json").write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "vertical_datum": vdatum,
+                        "applied_sensors": ["rgb"],
+                        "sensors": {"rgb": {"applied": True, "vertical_datum": vdatum}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            opt = c.get("/api/missions/mg_exp/export-options").json()
+            assert "gcps" in opt["available_products"]
+            assert opt["gcp_blocks_geoid"] is should_block
+            assert opt["gcp_blocked_products"] == (["dsm"] if should_block else [])
+            assert opt["gcp_vertical_datum"] == vdatum
+
+            chk = c.post(
+                "/api/missions/mg_exp/check-export",
+                data={
+                    "export_dir": "/home/usuario/entregas/mg_exp",
+                    "export_epsg": "9377",
+                    "export_vertical_datum": "egm96",
+                },
+            ).json()
+            if should_block:
+                assert chk["ok"] is False
+                assert "GCP" in " ".join(chk["errors"])
+            else:
+                # Si la grilla egm96 está instalada debe pasar; nunca debe fallar por bloqueo GCP.
+                assert "GCP" not in " ".join(chk["errors"])
+
+    def test_thermal_only_y_mixed_frame_check_export_por_producto(self, app):
+        import json
+
+        c, M, runs, montaje = app
+
+        # 1) Misión solo-térmico con GCP ortométrico -> bloquea pointclouds en /export-options, /check-export y /export
+        th_out = runs / "mg_th" / "outputs"
+        th_out.mkdir(parents=True)
+        (th_out / "thermal_orthomosaic.tif").write_bytes(b"")
+        (th_out / "point_cloud_thermal.copc.laz").write_bytes(b"")
+        (th_out / "point_cloud_thermal.copc.laz.vertical.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "sensor": "thermal",
+                    "gcp_applied": True,
+                    "vertical_datum": "orthometric",
+                    "gcp_sha256": "th123",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (th_out / "gcp_summary.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "vertical_datum": "orthometric",
+                    "applied_sensors": ["thermal"],
+                    "sensors": {"thermal": {"applied": True, "vertical_datum": "orthometric"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        opt_th = c.get("/api/missions/mg_th/export-options").json()
+        assert opt_th["gcp_blocks_geoid"] is True
+        assert opt_th["gcp_blocked_products"] == ["pointclouds"]
+        assert "thermal" in opt_th["gcp_blocks_geoid_reason"]
+
+        chk_th_pc = c.post(
+            "/api/missions/mg_th/check-export",
+            data={
+                "export_dir": "/home/usuario/entregas/mg_th",
+                "export_products": "pointclouds",
+                "export_epsg": "9377",
+                "export_vertical_datum": "egm96",
+            },
+        ).json()
+        assert chk_th_pc["ok"] is False
+        assert "thermal" in " ".join(chk_th_pc["errors"])
+
+        r_exp_th = c.post(
+            "/api/missions/mg_th/export",
+            data={
+                "export_dir": "/home/usuario/entregas/mg_th",
+                "export_products": "pointclouds",
+                "export_epsg": "9377",
+                "export_vertical_datum": "egm96",
+            },
+        )
+        assert r_exp_th.status_code == 400 and "thermal" in r_exp_th.json()["detail"]
+
+        # 2) Misión de marco mixto: MS con GCP ortométrico + RGB solo RTK (dsm.tif en marco RTK elipsoidal)
+        mix_dir = runs / "mg_mix"
+        mix_out = mix_dir / "outputs"
+        mix_out.mkdir(parents=True)
+        (mix_out / "dsm.tif").write_bytes(b"")
+        (mix_out / "dsm.tif.vertical.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "sensor": "rgb",
+                    "gcp_applied": False,
+                    "vertical_datum": "ellipsoidal",
+                    "gcp_sha256": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (mix_out / "point_cloud_rgb.copc.laz").write_bytes(b"")
+        (mix_out / "point_cloud_rgb.copc.laz.vertical.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "sensor": "rgb",
+                    "gcp_applied": False,
+                    "vertical_datum": "ellipsoidal",
+                    "gcp_sha256": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (mix_out / "point_cloud_multispectral.copc.laz").write_bytes(b"")
+        (mix_out / "point_cloud_multispectral.copc.laz.vertical.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "sensor": "multispectral",
+                    "gcp_applied": True,
+                    "vertical_datum": "orthometric",
+                    "gcp_sha256": "ms123",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (mix_out / "gcp_summary.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "vertical_datum": "orthometric",
+                    "applied_sensors": ["multispectral"],
+                    "skipped_sensors": ["rgb"],
+                    "sensors": {
+                        "rgb": {"applied": False, "status": "unstaged"},
+                        "multispectral": {"applied": True, "vertical_datum": "orthometric"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        opt_mix = c.get("/api/missions/mg_mix/export-options").json()
+        assert opt_mix["gcp_blocks_geoid"] is True
+        assert opt_mix["gcp_blocked_products"] == ["pointclouds"]
+        assert "dsm" not in opt_mix["gcp_blocked_reasons"]
+        assert "multispectral" in opt_mix["gcp_blocked_reasons"]["pointclouds"]
+
+        # Si selecciona pointclouds (o dsm,pointclouds), check-export bloquea egm96
+        chk_mix_pc = c.post(
+            "/api/missions/mg_mix/check-export",
+            data={
+                "export_dir": "/home/usuario/entregas/mg_mix",
+                "export_products": "dsm,pointclouds",
+                "export_epsg": "9377",
+                "export_vertical_datum": "egm96",
+            },
+        ).json()
+        assert chk_mix_pc["ok"] is False
+        assert "multispectral" in " ".join(chk_mix_pc["errors"])
+
+        # Si selecciona SOLO el DSM RGB (en marco RTK elipsoidal), NO se bloquea por GCP
+        chk_mix_dsm = c.post(
+            "/api/missions/mg_mix/check-export",
+            data={
+                "export_dir": "/home/usuario/entregas/mg_mix",
+                "export_products": "dsm",
+                "export_epsg": "9377",
+                "export_vertical_datum": "egm96",
+            },
+        ).json()
+        assert "GCP" not in " ".join(chk_mix_dsm["errors"])
+
+    def test_sidecars_sin_gcp_summary_crash_publishing_presidecar_y_legacy_en_webapp(self, app):
+        """Paths 3, 4 y recuperación ante fallos en endpoints Webapp (/export-options, /check-export, /status)."""
+        import json
+
+        c, M, runs, montaje = app
+
+        # A) Path 3 / Path 4: sidecar ortométrico SIN gcp_summary.json -> sigue bloqueando egm96
+        p3_out = runs / "mg_no_sum" / "outputs"
+        p3_out.mkdir(parents=True)
+        (p3_out / "dsm.tif").write_bytes(b"dsm")
+        (p3_out / "dsm.tif.vertical.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "sensor": "rgb",
+                    "gcp_applied": True,
+                    "vertical_datum": "orthometric",
+                    "gcp_sha256": "rgb_sha",
+                }
+            ),
+            encoding="utf-8",
+        )
+        opt_p3 = c.get("/api/missions/mg_no_sum/export-options").json()
+        assert opt_p3["gcp_blocks_geoid"] is True
+        assert opt_p3["gcp_blocked_products"] == ["dsm"]
+        assert opt_p3["gcp_vertical_datum"] == "orthometric"
+        chk_p3 = c.post(
+            "/api/missions/mg_no_sum/check-export",
+            data={
+                "export_dir": "/home/usuario/entregas/mg_no_sum",
+                "export_products": "dsm",
+                "export_epsg": "9377",
+                "export_vertical_datum": "egm96",
+            },
+        ).json()
+        assert chk_p3["ok"] is False and "dsm.tif" in " ".join(chk_p3["errors"])
+
+        # B) Sidecar interrumpido en state='publishing' -> fail-closed
+        (p3_out / "dsm.tif.vertical.json").write_text(
+            json.dumps({"schema": 1, "state": "publishing"}), encoding="utf-8"
+        )
+        opt_pub = c.get("/api/missions/mg_no_sum/export-options").json()
+        assert opt_pub["gcp_blocks_geoid"] is True
+        assert opt_pub["gcp_blocked_products"] == ["dsm"]
+
+        # C) Pre-sidecar con gcp_summary.json pero SIN .vertical.json -> fail-closed
+        (p3_out / "dsm.tif.vertical.json").unlink()
+        (p3_out / "gcp_summary.json").write_text(
+            json.dumps({"enabled": True, "vertical_datum": "orthometric", "applied_sensors": ["rgb"]}),
+            encoding="utf-8",
+        )
+        opt_pre = c.get("/api/missions/mg_no_sum/export-options").json()
+        assert opt_pre["gcp_blocks_geoid"] is True
+
+        # D) Misión legacy previa a GCP (sin sidecar y sin gcp_summary.json) -> permite egm96
+        (p3_out / "gcp_summary.json").unlink()
+        opt_leg = c.get("/api/missions/mg_no_sum/export-options").json()
+        assert opt_leg["gcp_blocks_geoid"] is False
+        assert opt_leg["gcp_blocked_products"] == []
+
+    def test_modal_js_alterna_egm96_por_gcp_blocked_products(self, app):
+        """Caso 7 (UI): el modal de exportación almacena gcp_blocked_products de /export-options
+        y recalcula egmOpt.disabled + #xm-gcp-vdatum-note cada vez que cambian los checkboxes (xmChecked)."""
+        import re
+
+        c, _M, _runs, _montaje = app
+        html = c.get("/").text
+        js = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+        assert "gcp_blocked_products" in js
+        assert "gcp_blocked_reasons" in js
+        assert "function updateExportModalGeoidGuard()" in js
+        m_toggle = re.search(r"function toggleExportModalProduct\s*\([^)]*\)\s*\{([^}]*)\}", js)
+        assert m_toggle is not None
+        assert "updateExportModalGeoidGuard()" in m_toggle.group(1)
+
+    def test_validate_y_start_rgb_ok_con_ms_solo_banda_secundaria_no_ofrece_include(self, app):
+        c, M, runs, montaje = app
+        contenido_rgb, rgb_imgs = self._gcp_valido_5pts()
+        ms_imgs = _bandas(["DJI_0001", "DJI_0002", "DJI_0003"])
+        _subir(runs, "mg_ms_nir", "rgb_thermal", rgb_imgs)
+        _subir(runs, "mg_ms_nir", "multispectral", ms_imgs)
+
+        gcp_mixed = contenido_rgb + (
+            b"466000 708900 1500 10 20 DJI_0001_MS_NIR.TIF MS1\n466000 708900 1500 15 25 DJI_0002_MS_NIR.TIF MS1\n"
+        )
+        r_up = c.post(
+            "/api/missions/mg_ms_nir/gcp",
+            data={"vertical_datum": "orthometric"},
+            files={"file": ("gcp_list.txt", gcp_mixed, "text/plain")},
+        )
+        assert r_up.status_code == 200
+
+        v_res = c.post(
+            "/api/missions/mg_ms_nir/validate",
+            data={"mode": "3d", "has_multispectral": "true", "gcp_on_insufficient": "ask"},
+        ).json()
+        assert v_res["ok"] is False
+        assert v_res["needs_gcp_decision"] is True
+        assert v_res["can_force_include"] is False
+        assert v_res["includible_insufficient_sensors"] == []
+        assert v_res["non_includible_insufficient_sensors"] == ["multispectral"]
+
+        r_409 = c.post(
+            "/api/missions/mg_ms_nir/start",
+            data={"mode": "3d", "has_multispectral": "true", "gcp_on_insufficient": "ask"},
+        )
+        assert r_409.status_code == 409
+        j_409 = r_409.json()
+        assert j_409["can_force_include"] is False
+        assert j_409["non_includible_insufficient_sensors"] == ["multispectral"]
+        assert "incluirlos igualmente" not in j_409["detail"]
+
+        r_400 = c.post(
+            "/api/missions/mg_ms_nir/start",
+            data={"mode": "3d", "has_multispectral": "true", "gcp_on_insufficient": "include"},
+        )
+        assert r_400.status_code == 400
+        assert "multispectral" in r_400.json()["detail"]

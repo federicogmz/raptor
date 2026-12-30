@@ -294,6 +294,13 @@ Procesamiento:
                            secuencial. El mosaico pierde detalle de solape;
                            las originales quedan intactas en la fuente y se
                            restauran solas en la próxima corrida.
+  --gcp ARCHIVO            Archivo gcp_list.txt (formato ODM) para amarre 3D
+                           junto con poses RTK/MRK (solo modo 3D).
+  --gcp-vertical-datum D   Datum vertical de las cotas en gcp_list.txt:
+                           unspecified (default, conserva datum GCP y bloquea
+                           EGM96 al exportar) | orthometric | ellipsoidal
+  --gcp-on-insufficient A  Acción si algún sensor tiene < 3 GCP no colineales
+                           o < 2 fotos/GCP: ask (default) | skip | include
   --reuse-odm              Reusar reconstrucciones ODM previas de --runs
   --max-concurrency N      Hilos de ODM (default: según la RAM disponible;
                            se detecta y se reparte solo por sensor/etapa)
@@ -360,6 +367,7 @@ cmd_run() {
   local mode="2.5d" preset="" quality="" terreno="plano" reuse=0 verbose=0 json=0 serve=0 port=8080 subsample=0
   local products="all" epsg="source" rfmt="cog" vfmt="geojson" concurrency=""
   local thermal_backend="" thermal_res_cm=""
+  local gcp_file="" gcp_vdatum="unspecified" gcp_on_insuff="ask"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -378,6 +386,9 @@ cmd_run() {
       --quality)               quality="$2"; shift 2 ;;
       --terreno)               terreno="$2"; shift 2 ;;
       --subsample)             subsample="$2"; shift 2 ;;
+      --gcp)                   [[ $# -ge 2 ]] || morir "--gcp requiere una ruta de archivo"; gcp_file="$2"; shift 2 ;;
+      --gcp-vertical-datum)    [[ $# -ge 2 ]] || morir "--gcp-vertical-datum requiere un valor"; gcp_vdatum="$2"; shift 2 ;;
+      --gcp-on-insufficient)   [[ $# -ge 2 ]] || morir "--gcp-on-insufficient requiere un valor"; gcp_on_insuff="$2"; shift 2 ;;
       --max-concurrency)       concurrency="$2"; shift 2 ;;
       --port)                  port="$2"; shift 2 ;;
       --reuse-odm)             reuse=1; shift ;;
@@ -419,6 +430,28 @@ cmd_run() {
       || morir "--subsample tiene que ser un entero >= 2 (recibido: $subsample)"
     [[ "$reuse" -eq 0 ]] || morir "--subsample no aplica con --reuse-odm (no se reconstruye nada)"
   fi
+  case "$gcp_vdatum" in
+    unspecified|orthometric|ellipsoidal) ;;
+    *) morir "--gcp-vertical-datum inválido: $gcp_vdatum (unspecified, orthometric o ellipsoidal)" ;;
+  esac
+  case "$gcp_on_insuff" in
+    ask|skip|include) ;;
+    *) morir "--gcp-on-insufficient inválido: $gcp_on_insuff (ask, skip o include)" ;;
+  esac
+  if [[ -z "$gcp_file" ]]; then
+    [[ "$gcp_vdatum" == "unspecified" ]] || morir "--gcp-vertical-datum requiere --gcp <archivo>"
+    [[ "$gcp_on_insuff" == "ask" ]] || morir "--gcp-on-insufficient requiere --gcp <archivo>"
+  else
+    gcp_file="$(abs "$gcp_file")"
+    [[ -f "$gcp_file" && -r "$gcp_file" && -s "$gcp_file" ]] \
+      || morir "--gcp debe ser un archivo regular, legible y no vacío: $gcp_file"
+    case "$mode" in
+      2.5d|zenith|thermal-convert)
+        morir "--gcp solo aplica al pipeline 3D ODM; agregá --mode 3d (el modo por defecto es 2.5d/Zenith)." ;;
+    esac
+    [[ "$reuse" -eq 0 ]] \
+      || morir "--gcp no es compatible con --reuse-odm porque requiere re-ejecutar el bundle adjustment 3D."
+  fi
 
   local args=(--rm --init -e "MODE=$mode" -e "SKIP_ODM=$reuse" -e "VERBOSE=$verbose" -e "PRESET=$preset" -e "TERRENO=$terreno" -e "SUB_SAMPLE=$subsample")
   [[ -n "$concurrency" ]] && args+=(-e "MAX_CONCURRENCY=$concurrency")
@@ -457,6 +490,16 @@ cmd_run() {
   else
     # Sin esto el entrypoint encontraría un /input_ms heredado de la imagen
     args+=(-e "MS_SOURCE_DIR=/sin_multiespectral")
+  fi
+
+  if [[ -n "$gcp_file" ]]; then
+    args+=(-v "$gcp_file:/input_gcp/gcp_list.txt:ro"
+           -e "GCP_FILE=/input_gcp/gcp_list.txt"
+           -e "GCP_VERTICAL_DATUM=$gcp_vdatum"
+           -e "GCP_ON_INSUFFICIENT=$gcp_on_insuff")
+    if [[ "$gcp_on_insuff" == "ask" && "$json" -eq 0 && -t 0 && -t 1 ]]; then
+      args+=(-it)
+    fi
   fi
 
   runs="$(abs "$runs")"; mkdir -p "$runs"

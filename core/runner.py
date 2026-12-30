@@ -114,6 +114,9 @@ class PipelineRun:
         subsample=0,
         mission_name=None,
         thermal_params: Optional[dict] = None,
+        gcp_file: Optional[str] = None,
+        gcp_vertical_datum: str = "unspecified",
+        gcp_on_insufficient: str = "ask",
     ):
         self.mode = normalize_mode(mode)
         self.source_dir = str(source_dir)
@@ -146,6 +149,9 @@ class PipelineRun:
         # Nombre de la misión para el payload de alerta/informe (opcional).
         self.mission_name = mission_name
         self.thermal_params = thermal_params
+        self.gcp_file = str(gcp_file) if gcp_file else None
+        self.gcp_vertical_datum = str(gcp_vertical_datum) if gcp_vertical_datum else "unspecified"
+        self.gcp_on_insufficient = str(gcp_on_insufficient) if gcp_on_insufficient else "ask"
         self.returncode = None
         self.raw_lines = []
         self._proc = None
@@ -193,6 +199,13 @@ class PipelineRun:
             for p_key in ("emissivity", "humidity", "distance", "reflection"):
                 if p_key in self.thermal_params and self.thermal_params[p_key] is not None:
                     env[f"THERMAL_{p_key.upper()}"] = str(self.thermal_params[p_key])
+
+        for k in ("GCP_FILE", "GCP_VERTICAL_DATUM", "GCP_ON_INSUFFICIENT"):
+            env.pop(k, None)
+        if self.gcp_file:
+            env["GCP_FILE"] = str(self.gcp_file)
+            env["GCP_VERTICAL_DATUM"] = self.gcp_vertical_datum
+            env["GCP_ON_INSUFFICIENT"] = self.gcp_on_insufficient
         return env
 
     async def start(self):

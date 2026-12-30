@@ -130,3 +130,73 @@ class TestResumen:
         _correr(monkeypatch)
         # Round-trip: si algo quedó como tipo numpy, json.dump ya habría fallado
         assert json.loads(json.dumps(_leer()))["modo"] == "rgb+thermal"
+
+    def test_incluye_resumen_y_vector_gcp_cuando_existen(self, salida, monkeypatch):
+        with open("outputs/gcp_summary.json", "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "enabled": True,
+                    "vertical_datum": "orthometric",
+                    "residual_kind": "fit_residual_non_independent",
+                    "applied_sensors": ["rgb"],
+                    "sensors": {"rgb": {"applied": True, "used_points": 5}},
+                },
+                fh,
+            )
+        wgs = osr.SpatialReference()
+        wgs.ImportFromEPSG(4326)
+        wgs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        v = ogr.GetDriverByName("GeoJSON").CreateDataSource("outputs/ground_control_points.geojson")
+        lyr = v.CreateLayer("gcps", wgs, ogr.wkbPoint)
+        for i in range(5):
+            f = ogr.Feature(lyr.GetLayerDefn())
+            f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT(-75.5{i} 6.4{i})"))
+            lyr.CreateFeature(f)
+        v = None
+
+        assert _correr(monkeypatch) == 0
+        r = _leer()
+        assert r["gcp"]["enabled"] is True
+        assert r["gcp"]["residual_kind"] == "fit_residual_non_independent"
+        assert r["vectores"]["gcps"]["entidades"] == 5
+        assert "vertical_provenance" not in r
+
+    def test_incluye_vertical_provenance_desde_sidecars_por_producto(self, salida, monkeypatch):
+        ds = gdal.GetDriverByName("GTiff").Create("outputs/dsm.tif", 16, 16, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform(GT)
+        ds.SetProjection(_wkt(9377))
+        ds.GetRasterBand(1).WriteArray(np.full((16, 16), 1500.0, dtype=np.float32))
+        ds = None
+        with open("outputs/dsm.tif.vertical.json", "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema": 1,
+                    "sensor": "rgb",
+                    "gcp_applied": True,
+                    "vertical_datum": "orthometric",
+                    "gcp_sha256": "deadbeef",
+                },
+                fh,
+            )
+        with open("outputs/point_cloud_rgb.copc.laz", "wb") as fh:
+            fh.write(b"copc")
+        with open("outputs/point_cloud_rgb.copc.laz.vertical.json", "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema": 1,
+                    "sensor": "rgb",
+                    "gcp_applied": True,
+                    "vertical_datum": "orthometric",
+                    "gcp_sha256": "deadbeef",
+                },
+                fh,
+            )
+
+        assert _correr(monkeypatch) == 0
+        r = _leer()
+        vp = r["vertical_provenance"]
+        assert vp["dsm.tif"]["state"] == "ready"
+        assert vp["dsm.tif"]["sensor"] == "rgb"
+        assert vp["dsm.tif"]["gcp_applied"] is True
+        assert vp["dsm.tif"]["vertical_datum"] == "orthometric"
+        assert vp["point_cloud_rgb.copc.laz"]["vertical_datum"] == "orthometric"

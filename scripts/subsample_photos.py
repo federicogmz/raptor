@@ -32,7 +32,13 @@ Uso (desde /app, como el resto del pipeline):
 import os
 import sys
 
-USO = "uso: python3 scripts/subsample_photos.py <proyecto_odm> <n>  (n>=2; n=1 o menor no hace nada)"
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gcp_utils import extract_gcp_stems  # noqa: E402
+
+USO = "uso: python3 scripts/subsample_photos.py <proyecto_odm> <n> [--gcp <gcp_list.txt>]  (n>=2; n=1 o menor no hace nada)"
 
 # Mismo set que BAND_SUFFIXES en prepare_multispectral_odm.py — las 4 bandas
 # de UNA captura M3M tienen que submuestrear SIEMPRE juntas (ver _capture_key).
@@ -68,11 +74,36 @@ def _capture_key(fname):
     return stem
 
 
+def _parse_args(argv):
+    gcp_path = None
+    pos = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--gcp":
+            if i + 1 >= len(argv):
+                return None, None, None, False
+            gcp_path = argv[i + 1]
+            i += 2
+        elif arg.startswith("--gcp="):
+            gcp_path = arg.split("=", 1)[1]
+            i += 1
+        else:
+            pos.append(arg)
+            i += 1
+    if len(pos) < 2:
+        return None, None, None, False
+    try:
+        return pos[0], int(pos[1]), gcp_path, True
+    except ValueError:
+        return None, None, None, False
+
+
 def main():
-    if len(sys.argv) < 3:
+    proj, n, gcp_path, ok = _parse_args(sys.argv[1:])
+    if not ok:
         print(USO)
         return 1
-    proj, n = sys.argv[1], int(sys.argv[2])
     if n < 2:
         print(f"  n={n} → sin submuestreo")
         return 0
@@ -125,7 +156,30 @@ def main():
     if len(capturas) < n:
         print(f"  ⚠ solo {len(capturas)} capturas — menos que el factor {n}, sin submuestreo")
         return 0
-    keep = {f for clave in capturas[::n] for f in groups[clave]}
+    base_keys = set(capturas[::n])
+    pinned_keys = set()
+    if gcp_path and os.path.isfile(gcp_path):
+        gcp_stems = extract_gcp_stems(gcp_path)
+        if gcp_stems:
+            for clave, gfiles in groups.items():
+                if clave.lower() in gcp_stems:
+                    pinned_keys.add(clave)
+                    continue
+                for gf in gfiles:
+                    if _is_mask_file(gf):
+                        continue
+                    gf_low = gf.lower()
+                    if gf_low in gcp_stems or os.path.splitext(gf_low)[0] in gcp_stems:
+                        pinned_keys.add(clave)
+                        break
+    keep_keys = base_keys | pinned_keys
+    extra_pinned = pinned_keys - base_keys
+    if extra_pinned:
+        print(
+            f"  📌 GCP: {len(extra_pinned)} captura(s) adicional(es) fijada(s) "
+            f"para preservar puntos de control ({len(pinned_keys)} con GCP en total)"
+        )
+    keep = {f for clave in keep_keys for f in groups[clave]}
     keep_photos = {f for f in keep if not _is_mask_file(f)}
     keep_masks = keep - keep_photos
     moved_photos = 0

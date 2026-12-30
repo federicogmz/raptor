@@ -89,7 +89,10 @@ PRESET="${PRESET:-${QUALITY:-estandar}}"
 # en silencio — confirmado en vivo, ver el comentario de TERRENOS.
 TERRENO="${TERRENO:-plano}"
 EXTERNAL_DEM="${EXTERNAL_DEM:-}"
-export MODE VERBOSE EXTERNAL_DEM RAPTOR_CAMERA_SEED
+GCP_FILE="${GCP_FILE:-}"
+GCP_VERTICAL_DATUM="${GCP_VERTICAL_DATUM:-unspecified}"
+GCP_ON_INSUFFICIENT="${GCP_ON_INSUFFICIENT:-ask}"
+export MODE VERBOSE EXTERNAL_DEM RAPTOR_CAMERA_SEED GCP_FILE GCP_VERTICAL_DATUM GCP_ON_INSUFFICIENT
 
 # ── Perfil de calidad ───────────────────────────────────────────────
 # La tabla completa (qué significa cada campo y por qué su valor) vive en
@@ -311,6 +314,25 @@ print('⏱️  ' + m['tiempo_texto'])
     ;;
 esac
 
+# Validación fail-fast de GCP antes de 2.5D, thermal-convert, CUDA y setup-data.
+if [[ -n "${GCP_FILE:-}" ]]; then
+  case "$MODE" in
+    2.5d|zenith|thermal-convert)
+      echo "❌ ERROR: --gcp solo aplica al pipeline 3D ODM; MODE='${MODE}' no soporta puntos de control (agregá --mode 3d)." >&2
+      exit 2 ;;
+  esac
+  if [[ "${SKIP_ODM:-0}" -eq 1 ]]; then
+    echo "❌ ERROR: --gcp no se puede combinar con --reuse-odm / SKIP_ODM=1 porque requiere re-ejecutar el bundle adjustment 3D." >&2
+    exit 2
+  fi
+  if ! python3 scripts/gcp_utils.py validate-syntax \
+    --gcp "$GCP_FILE" \
+    --vertical-datum "${GCP_VERTICAL_DATUM:-unspecified}" \
+    --on-insufficient "${GCP_ON_INSUFFICIENT:-ask}"; then
+    exit 2
+  fi
+fi
+
 if [[ "$MODE" == "2.5d" ]]; then
   source scripts/progress.sh
   echo "═══════════════════════════════════════════════════"
@@ -455,6 +477,35 @@ if [[ "$DBAND" -eq 1 && "$D_COUNT" -gt 0 ]]; then
   echo "   Banda D: ${D_COUNT} imágenes"
 elif [[ "$DBAND" -eq 1 ]]; then
   echo "  ⚠ Se pidió el mosaico de banda D pero no hay archivos *_D.JPG — se omite."
+fi
+
+# Validación multi-sensor de GCP y prompt interactivo ANTES de subshells en
+# segundo plano (M8): resuelve GCP_ON_INSUFFICIENT a 'skip' o 'include' para
+# que cada sensor corra de forma no interactiva.
+if [[ -n "${GCP_FILE:-}" ]]; then
+  _gcp_dir_args=()
+  [[ "$RUN_RGB" -eq 1 && -d data/rgb_mosaico ]] && _gcp_dir_args+=(--rgb-dir data/rgb_mosaico)
+  [[ "$RUN_THERMAL" -eq 1 && -d data/termica_mosaico ]] && _gcp_dir_args+=(--thermal-dir data/termica_mosaico)
+  [[ "$RUN_MULTISPECTRAL" -eq 1 && -d data/multiespectral_mosaico ]] && _gcp_dir_args+=(--ms-dir data/multiespectral_mosaico)
+  [[ "$DO_DBAND" -eq 1 && -d data/dband_mosaico ]] && _gcp_dir_args+=(--dband-dir data/dband_mosaico)
+  _gcp_dec_file="$(mktemp)"
+  if ! python3 scripts/gcp_utils.py validate-staged \
+    --gcp "$GCP_FILE" \
+    ${_gcp_dir_args[@]+"${_gcp_dir_args[@]}"} \
+    --on-insufficient "${GCP_ON_INSUFFICIENT:-ask}" \
+    --vertical-datum "${GCP_VERTICAL_DATUM:-unspecified}" \
+    --decision-out "$_gcp_dec_file"; then
+    rm -f "$_gcp_dec_file"
+    exit 2
+  fi
+  _gcp_resolved="$(tr -d '[:space:]' < "$_gcp_dec_file" 2>/dev/null || true)"
+  rm -f "$_gcp_dec_file"
+  if [[ "$_gcp_resolved" == "skip" || "$_gcp_resolved" == "include" ]]; then
+    GCP_ON_INSUFFICIENT="$_gcp_resolved"
+  else
+    echo "❌ ERROR: decisión GCP inválida devuelta por validate-staged: '${_gcp_resolved}'" >&2
+    exit 2
+  fi
 fi
 
 # Ruta de vuelo EN SEGUNDO PLANO, apenas las fotos están organizadas.
@@ -736,6 +787,9 @@ _firma_proyecto_odm() {
        && "$_has_cam" -eq 0 && -s "$proj_dir/.raptor_camera_seed.json" ]]; then
       sha1sum "$proj_dir/.raptor_camera_seed.json" 2>/dev/null | awk '{print "camseed=" $1}'
     fi
+    if [[ -f "$proj_dir/gcp_list.txt" ]]; then
+      sha1sum "$proj_dir/gcp_list.txt" 2>/dev/null | awk '{print "gcp=" $1}'
+    fi
   } | sha1sum | awk '{print $1}'
 }
 
@@ -840,6 +894,16 @@ run_odm() {
     [[ -n "$current_camseed" ]] || current_camseed="none"
   fi
 
+  local gcp_file="${proj_dir}/gcp_list.txt"
+  local gcp_meta_file="${proj_dir}/.raptor_gcp_meta.json"
+  local gcp_used_marker="${proj_dir}/.raptor_gcp_used"
+  local gcp_used_json="${proj_dir}/.raptor_gcp_used.json"
+  local current_gcp="none"
+  if [[ -f "$gcp_file" ]]; then
+    current_gcp="$(sha1sum "$gcp_file" 2>/dev/null | awk '{print $1}')"
+    [[ -n "$current_gcp" ]] || current_gcp="none"
+  fi
+
   if [[ "$opt_disk" -eq 1 && "$force_odm" -eq 0 && -f "$ok_marker" ]]; then
     local firma firma_ok
     firma="$(_firma_proyecto_odm "$proj_dir" "$@")"
@@ -851,6 +915,11 @@ run_odm() {
        && ( "$needs_dsm" -eq 0 || -f "${proj_dir}/odm_dem/dsm.tif" ) ]]; then
       if [[ ! -f "${proj_dir}/images.json" && -f "${proj_dir}/.raptor_images.json.bak" ]]; then
         cp -f "${proj_dir}/.raptor_images.json.bak" "${proj_dir}/images.json"
+      fi
+      if [[ -f "$gcp_file" && -f "$gcp_meta_file" ]]; then
+        cp -f "$gcp_meta_file" "${gcp_used_json}.tmp.$$" && mv -f "${gcp_used_json}.tmp.$$" "$gcp_used_json" || return 1
+      elif [[ ! -f "$gcp_file" ]]; then
+        rm -f "$gcp_used_marker" "$gcp_used_json" || return 1
       fi
       echo "♻  ODM (${label}): firma y artefactos íntegros — reusando ${proj_dir} (RAPTOR_FORCE_ODM=1 para forzar)" \
         | tee -a "$logfile"
@@ -867,9 +936,19 @@ run_odm() {
     prev_camseed="legacy_unseeded"
   fi
 
-  if [[ -d "$proj_dir" && ( "$force_odm" -eq 1 || -f "$ok_marker" || -f "$purgado_marker" || -L "$purgado_marker" || "$current_camseed" != "$prev_camseed" ) ]]; then
+  local prev_gcp="none"
+  if [[ -f "$gcp_used_marker" ]]; then
+    prev_gcp="$(cat "$gcp_used_marker" 2>/dev/null || echo none)"
+  elif [[ -f "$gcp_used_json" || -f "${proj_dir}/odm_georeferencing/gcp_list_utm.txt" || -f "${proj_dir}/opensfm/gcp_list.txt" ]]; then
+    prev_gcp="legacy_gcp"
+  fi
+
+  if [[ -d "$proj_dir" && ( "$force_odm" -eq 1 || -f "$ok_marker" || -f "$purgado_marker" || -L "$purgado_marker" || "$current_camseed" != "$prev_camseed" || "$current_gcp" != "$prev_gcp" ) ]]; then
     if [[ "$current_camseed" != "$prev_camseed" && -d "${proj_dir}/opensfm" ]]; then
       echo "📷 Semilla intrínseca cambió (${prev_camseed:0:8} → ${current_camseed:0:8}) — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
+    fi
+    if [[ "$current_gcp" != "$prev_gcp" && -d "${proj_dir}/opensfm" ]]; then
+      echo "📍 Configuración GCP cambió (${prev_gcp:0:8} → ${current_gcp:0:8}) — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
     fi
     # Garantiza .raptor_purgado en disco antes de borrar artefactos y solo lo
     # remueve al final: si la purga se interrumpe a mitad, la siguiente corrida
@@ -890,10 +969,25 @@ run_odm() {
            "${proj_dir}/odm_dem" "${proj_dir}/odm_report" \
            "${proj_dir}/entwine_pointcloud" \
       || { echo "❌ Purga incompleta en ${proj_dir}" | tee -a "$logfile" || true; return 1; }
+    rm -f "$gcp_used_marker" "$gcp_used_json" || return 1
     rm -rf "$purgado_marker" || return 1
   fi
   mkdir -p "$proj_dir" || return 1
   printf '%s\n' "$current_camseed" > "$seed_used_marker" || return 1
+  if [[ "$current_gcp" != "none" ]]; then
+    printf '%s\n' "$current_gcp" > "$gcp_used_marker" || return 1
+    if [[ -f "$gcp_meta_file" ]]; then
+      cp -f "$gcp_meta_file" "${gcp_used_json}.tmp.$$" && mv -f "${gcp_used_json}.tmp.$$" "$gcp_used_json" || return 1
+    else
+      local _gcp_sha256
+      _gcp_sha256="$(sha256sum "$gcp_file" 2>/dev/null | awk '{print $1}')"
+      printf '{"schema": 1, "sensor": "%s", "applied": true, "vertical_datum": "unspecified", "sha256": "%s"}\n' \
+        "$label" "${_gcp_sha256:-$current_gcp}" > "${gcp_used_json}.tmp.$$" \
+        && mv -f "${gcp_used_json}.tmp.$$" "$gcp_used_json" || return 1
+    fi
+  else
+    rm -f "$gcp_used_marker" "$gcp_used_json"
+  fi
 
   local tracks="${proj_dir}/opensfm/tracks.csv"
   local tracks_bak="${proj_dir}/opensfm/.tracks.csv.bak"
@@ -926,23 +1020,51 @@ run_odm() {
     fi
   fi
 
-  local opt_flag=() cam_flag=()
+  local opt_flag=() cam_flag=() gcp_flags=()
   [[ "$opt_disk" -eq 1 ]] && opt_flag=(--optimize-disk-space)
   [[ "$current_camseed" != "none" ]] && cam_flag=(--cameras "$(pwd)/${seed_file}")
+  [[ "$current_gcp" != "none" ]] && gcp_flags=(--gcp "$(pwd)/${gcp_file}" --force-gps)
 
   set +e
   local status
-  if [[ "$fast_ortho" -eq 1 ]]; then
-    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${opt_flag[@]+"${opt_flag[@]}"}
-    status=$?
-    if [[ $status -eq 0 && "$current_camseed" != "none" ]]; then
-      _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
+  if [[ "${#gcp_flags[@]}" -eq 0 ]]; then
+    if [[ "$fast_ortho" -eq 1 ]]; then
+      _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${opt_flag[@]+"${opt_flag[@]}"}
+      status=$?
+      if [[ $status -eq 0 && "$current_camseed" != "none" ]]; then
+        _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
+      fi
+    else
+      # Fase 1 (--end-with opensfm) SIN --optimize-disk-space: ODM 3.6.2
+      # (run_opensfm.py:44-52,251-265; opendm/osfm.py:483) conservaría o borraría
+      # features/, matches/, tracks.csv y undistorted/ necesarias para openmvs.
+      _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"} --end-with opensfm
+      status=$?
+      if [[ $status -eq 0 ]]; then
+        if [[ "$current_camseed" != "none" ]]; then
+          _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
+        fi
+        if [[ "$opt_disk" -eq 1 && -s "$tracks" ]]; then
+          cp -f "$tracks" "$tracks_bak"
+        fi
+        # Fase 2 CON --optimize-disk-space: ODM 3.6.2 purga depthmaps/scene_dense
+        # (openmvs.py:240-251), undistorted/images (mvstex.py:178-186) y
+        # filtered_point_cloud tras odm_georeferenced_model.laz (odm_georeferencing.py:279).
+        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" openmvs "$@" ${cam_flag[@]+"${cam_flag[@]}"} --rerun-from openmvs ${opt_flag[@]+"${opt_flag[@]}"}
+        status=$?
+      fi
     fi
   else
-    # Fase 1 (--end-with opensfm) SIN --optimize-disk-space: ODM 3.6.2
-    # (run_opensfm.py:44-52,251-265; opendm/osfm.py:483) conservaría o borraría
-    # features/, matches/, tracks.csv y undistorted/ necesarias para openmvs.
-    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"} --end-with opensfm
+    # Con GCP activo (M6): Fase 1 omite --skip-report para que OpenSfM genere
+    # opensfm/stats/{stats,ground_control_points}.json; Fase 2 conserva
+    # --skip-report para evitar el PDF pesado mientras odm_georeferencing
+    # consume ground_control_points.json.
+    local args_phase1=()
+    for a in "$@"; do
+      [[ "$a" == "--skip-report" ]] && continue
+      args_phase1+=("$a")
+    done
+    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" ${args_phase1[@]+"${args_phase1[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} "${gcp_flags[@]}" --end-with opensfm
     status=$?
     if [[ $status -eq 0 ]]; then
       if [[ "$current_camseed" != "none" ]]; then
@@ -951,10 +1073,11 @@ run_odm() {
       if [[ "$opt_disk" -eq 1 && -s "$tracks" ]]; then
         cp -f "$tracks" "$tracks_bak"
       fi
-      # Fase 2 CON --optimize-disk-space: ODM 3.6.2 purga depthmaps/scene_dense
-      # (openmvs.py:240-251), undistorted/images (mvstex.py:178-186) y
-      # filtered_point_cloud tras odm_georeferenced_model.laz (odm_georeferencing.py:279).
-      _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" openmvs "$@" ${cam_flag[@]+"${cam_flag[@]}"} --rerun-from openmvs ${opt_flag[@]+"${opt_flag[@]}"}
+      if [[ "$fast_ortho" -eq 1 ]]; then
+        _odm_invocar "$name" "$light_conc" "$logfile" "$label" odm_filterpoints "$@" ${cam_flag[@]+"${cam_flag[@]}"} "${gcp_flags[@]}" --rerun-from odm_georeferencing ${opt_flag[@]+"${opt_flag[@]}"}
+      else
+        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" openmvs "$@" ${cam_flag[@]+"${cam_flag[@]}"} "${gcp_flags[@]}" --rerun-from openmvs ${opt_flag[@]+"${opt_flag[@]}"}
+      fi
       status=$?
     fi
   fi
@@ -1522,7 +1645,9 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
       # fragmentó en 8 componentes sueltos. Se prioriza cobertura real.
       if [[ "${SUB_SAMPLE:-0}" -gt 1 && "$_label" != "multispectral" ]]; then
         echo "--- ${_label}: modo urgencia — procesando 1 de cada $SUB_SAMPLE fotos ---"
-        python3 scripts/subsample_photos.py "processing/$(_odm_proyecto "$_label")" "$SUB_SAMPLE" || true
+        _sub_gcp_flag=()
+        [[ -n "${GCP_FILE:-}" ]] && _sub_gcp_flag=(--gcp "$GCP_FILE")
+        python3 scripts/subsample_photos.py "processing/$(_odm_proyecto "$_label")" "$SUB_SAMPLE" ${_sub_gcp_flag[@]+"${_sub_gcp_flag[@]}"} || true
       elif [[ "${SUB_SAMPLE:-0}" -gt 1 ]]; then
         echo "--- ${_label}: modo urgencia activo, pero SIN submuestrear este sensor — su reconstrucción se fragmenta con menos solape (medido en vivo) ---"
       fi
@@ -1546,6 +1671,21 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
           touch "$FALLOFLAG"
           exit 1
         fi
+      fi
+
+      _gcp_proj_dir="processing/$(_odm_proyecto "$_label")"
+      if [[ -n "${GCP_FILE:-}" ]]; then
+        if ! python3 scripts/gcp_utils.py stage \
+          --gcp "$GCP_FILE" \
+          --project-dir "$_gcp_proj_dir" \
+          --sensor "$_label" \
+          --on-insufficient "${GCP_ON_INSUFFICIENT:-ask}" \
+          --vertical-datum "${GCP_VERTICAL_DATUM:-unspecified}"; then
+          touch "$FALLOFLAG"
+          exit 1
+        fi
+      else
+        rm -f "${_gcp_proj_dir}/gcp_list.txt" "${_gcp_proj_dir}/.raptor_gcp_meta.json"
       fi
 
       echo "--- ODM ${_label}: ${_hilos_light} hilos en SfM, ${_hilos} en la fase densa ---"
@@ -1853,6 +1993,9 @@ python3 scripts/compute_coverage.py || true
 # entrega (o queda 'mision').
 export RAPTOR_MISSION="${RAPTOR_MISSION:-$(basename "${EXPORT_DIR:-/input}" 2>/dev/null || echo mision)}"
 python3 scripts/notify_alert.py || true
+if [[ -f scripts/gcp_utils.py ]]; then
+  python3 scripts/gcp_utils.py collect-summary --processing-dir processing --outputs-dir outputs || true
+fi
 python3 scripts/export_report.py || true
 
 stage_begin "Generación de tiles XYZ"

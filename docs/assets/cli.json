@@ -103,6 +103,34 @@
     },
     {
       "category": "Processing",
+      "default": null,
+      "description": "ODM-format gcp_list.txt file for 3D bundle adjustment alongside RTK/MRK poses (3D ODM mode only; incompatible with 2.5d and --reuse-odm).",
+      "flag": "--gcp FILE"
+    },
+    {
+      "category": "Processing",
+      "choices": [
+        "unspecified",
+        "orthometric",
+        "ellipsoidal"
+      ],
+      "default": "unspecified",
+      "description": "Vertical datum of Z coordinates in gcp_list.txt (requires --gcp). Unspecified and orthometric block EGM96/geoid shifts on export.",
+      "flag": "--gcp-vertical-datum DATUM"
+    },
+    {
+      "category": "Processing",
+      "choices": [
+        "ask",
+        "skip",
+        "include"
+      ],
+      "default": "ask",
+      "description": "Action when any active sensor has < 3 non-collinear GCPs or < 2 observations/GCP (requires --gcp).",
+      "flag": "--gcp-on-insufficient ACTION"
+    },
+    {
+      "category": "Processing",
       "default": false,
       "description": "Reuse existing ODM reconstruction stages from --runs directory.",
       "flag": "--reuse-odm"

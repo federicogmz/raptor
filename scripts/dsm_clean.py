@@ -20,6 +20,7 @@ iterativo por mediana+MAD de siempre (picos puntuales de reconstrucción).
 
 import gc
 import os
+from pathlib import Path
 import sys
 import numpy as np
 from osgeo import gdal
@@ -33,6 +34,24 @@ from scipy import ndimage
 # para ventanas mayores a 5×5 y acá son float32 con ventana 9×9.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fast_median import median_filter_fast  # noqa: E402
+from gcp_utils import (  # noqa: E402
+    SENSOR_PROJECT_DIR,
+    project_vertical_provenance,
+    publish_with_vertical,
+    sensor_for_pointcloud_path,
+)
+
+
+def _infer_dsm_source_project(src_path: str) -> tuple[str | None, Path | None]:
+    p = Path(src_path)
+    proj_by_dir = {v: k for k, v in SENSOR_PROJECT_DIR.items()}
+    for cand in (p, *p.parents):
+        if cand.name in proj_by_dir:
+            return proj_by_dir[cand.name], cand
+    if p.parent.name == "odm_dem":
+        return sensor_for_pointcloud_path(p), p.parent.parent
+    return sensor_for_pointcloud_path(p), p.parent
+
 
 gdal.UseExceptions()
 
@@ -46,7 +65,7 @@ gdal.UseExceptions()
 # DSM del proyecto multiespectral, que también corre con --dsm. El algoritmo de
 # limpieza es idéntico (no depende del sensor, solo de la geometría del DSM).
 SRC = os.environ.get("DSM_SRC", "processing/rgb_odm/odm_dem/dsm.tif")
-OUT = "outputs/dsm.tif"  # producto: DSM limpio
+OUT = os.environ.get("DSM_OUT", "outputs/dsm.tif")  # producto: DSM limpio
 MIN_COVERAGE = 0.85  # un DSM bueno de este vuelo cubre ~96%; <85% = degradado
 MAX_RES_CM = 25.0  # ODM nativo da 20cm; >25cm = corrida de baja calidad
 FLAT_VAR_THRESH = 1e-5  # m², ventana 5x5 — terreno real nunca es esto de plano
@@ -219,11 +238,31 @@ print(
     f"{100 * m.mean():.1f}% real estricto sin relleno)"
 )
 
-drv = gdal.GetDriverByName("GTiff")
-o = drv.Create(OUT, W, H, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_NEEDED"])
-o.SetGeoTransform(gt)
-o.SetProjection(ds.GetProjection())
-o.GetRasterBand(1).WriteArray(out)
-o.GetRasterBand(1).SetNoDataValue(float("nan"))
+os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
+_tmp_out = f"{OUT}.tmp.{os.getpid()}.tif"
+_dsm_sensor, _dsm_proj = _infer_dsm_source_project(SRC)
+_dsm_prov = project_vertical_provenance(_dsm_proj, _dsm_sensor)
 o = None
+try:
+    drv = gdal.GetDriverByName("GTiff")
+    o = drv.Create(_tmp_out, W, H, 1, gdal.GDT_Float32, ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_NEEDED"])
+    o.SetGeoTransform(gt)
+    o.SetProjection(ds.GetProjection())
+    o.GetRasterBand(1).WriteArray(out)
+    o.GetRasterBand(1).SetNoDataValue(float("nan"))
+    o.FlushCache()
+    o = None
+    ds = None
+    try:
+        os.chmod(_tmp_out, 0o666)
+    except OSError:
+        pass
+    publish_with_vertical(_tmp_out, OUT, _dsm_prov)
+finally:
+    o = None
+    if os.path.exists(_tmp_out):
+        try:
+            os.unlink(_tmp_out)
+        except OSError:
+            pass
 print(f"✅ {OUT}")

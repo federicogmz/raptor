@@ -51,6 +51,15 @@ IMG_0001.tif -75.58921   6.16843     2150.4      34.2   -89.5    0.1     0.05   
   2. Elevation-guided feature matching constraints in 3D reconstruction.
   3. Vertical datum calibration against Laser Rangefinder (LRF) and GNSS observations.
 
+### 3.4. Ground Control Points (`gcp_list.txt` — Level 2 / 3D ODM Only)
+- **Scope & fail-fast rules:** Supported exclusively in Level 2 3D ODM (`--gcp`, `--gcp-vertical-datum <unspecified|orthometric|ellipsoidal>`, `--gcp-on-insufficient <ask|skip|include>`). Rejected fail-fast on Level 1 `2.5d` (`Zenith`), `thermal-convert`, and `--reuse-odm` (`SKIP_ODM=1`).
+- **Input format (`scripts/gcp_utils.py`):** UTF-8 plain text (`<= 5 MiB`). First non-comment line is an ODM CRS header (`EPSG:<code>`, `WGS84 UTM <1..60><N|S>`, or `+proj=...` PROJ4 string; bare `WGS84` is invalid). Coordinates follow traditional GIS axis order **`X = Easting/Lon, Y = Northing/Lat`** (including `EPSG:9377` and `EPSG:4326`), with whitespace columns `geo_x geo_y geo_z im_x im_y image_name [gcp_name]`.
+- **Staging & execution invariants:**
+  1. Post-setup `validate-staged` checks per-sensor matching (RGB exact; thermal `.jpg/.jpeg` → `.tif` + whitespace normalization; multispectral primary band `_MS_G`; D-band exact), `setup-data.sh` `__` collisions, lazy image bounds, and `>= 3` unique non-collinear triangulable GCPs (`>= 2` obs/GCP, `l2/l1 >= 1e-4`), resolving `ask` before parallel workers spawn.
+  2. `subsample_photos.py --gcp` pins GCP-referenced captures during stride subsampling.
+  3. `run_odm()` hashes `<proj>/gcp_list.txt` into `.raptor_gcp_used` for cache invalidation, passes `--gcp ... --force-gps` (OpenSfM `bundle_compensate_gps_bias: yes`, never `--use-exif`), and splits ODM into Phase 1 (omitting `--skip-report` to preserve `opensfm/stats/ground_control_points.json`) and Phase 2 (retaining `--skip-report` during `openmvs`/`odm_georeferencing`).
+  4. `trim_low_overlap_edges.py` (`_resolve_dsm_for_sensor`) isolates non-RGB sensors whose GCP anchor state differs from `rgb_odm` so external `outputs/dsm.tif` never mixes vertical datums.
+
 ---
 
 ## 4. Engine Output Specification
@@ -61,6 +70,7 @@ The engine writes the following standardized artifacts to the target output dire
 - `rgb_orthomosaic.tif`: 3-band or 4-band RGBA visual orthomosaic (`Byte`, `0–255`), DEFLATE/LZW compressed with internal overview pyramids.
 - `thermal_orthomosaic.tif`: Single-band `Float32` radiometric orthomosaic in **physical degrees Celsius (°C)**.
 - `dsm.tif`: Single-band `Float32` Digital Surface Model (meters above vertical datum).
+- `gcp_summary.json` & `ground_control_points.geojson` *(Level 2 with `--gcp`)*: Internal fit residuals (`residual_kind: "fit_residual_non_independent"`, no CE90/LE90) and per-point GeoJSON (`EPSG:4326`). On export (`export_products.py` via `inspect_vertical_products`), `egm96`/`geoid:*` vertical datum conversion is guarded across **all 4 sensors' vertical outputs** (`outputs/dsm.tif` and `outputs/point_cloud_{rgb,thermal,multispectral,dband}.copc.laz`) using per-product sidecars (`outputs/*.vertical.json`) backed by committed project provenance (`processing/<proj>/.raptor_gcp_used.json`), blocking fail-closed whenever any selected vertical product is GCP-anchored with `vertical_datum != "ellipsoidal"` or has unknown/corrupt provenance.
 
 ### 4.2. MANDATORY INVARIANT: Radiometric Integrity
 > [!IMPORTANT]

@@ -18,6 +18,12 @@ from datetime import datetime, timezone
 import numpy as np
 from osgeo import gdal, ogr
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gcp_utils import load_all_vertical_provenance  # noqa: E402
+
 gdal.UseExceptions()
 
 OUTPUTS = "outputs"
@@ -34,6 +40,7 @@ RASTERS = {
 }
 VECTORES = {
     "flight_path": f"{OUTPUTS}/flight_path.geojson",
+    "gcps": os.path.join(OUTPUTS, "ground_control_points.geojson"),
 }
 
 
@@ -129,6 +136,18 @@ def main():
                 resumen["cobertura_vs_vuelo"] = json.load(f)
         except Exception:
             pass
+
+    gcp_summary_path = os.path.join(OUTPUTS, "gcp_summary.json")
+    if os.path.isfile(gcp_summary_path):
+        try:
+            with open(gcp_summary_path, encoding="utf-8") as f:
+                resumen["gcp"] = json.load(f)
+        except Exception:
+            pass
+
+    vprov = load_all_vertical_provenance(OUTPUTS)
+    if vprov:
+        resumen["vertical_provenance"] = vprov
 
     export_dir = os.environ.get("EXPORT_DIR", "").strip()
     if export_dir:

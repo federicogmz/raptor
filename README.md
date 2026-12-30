@@ -259,6 +259,24 @@ as much as the code itself. `./raptor run --help` lists all the options.
 Unlike the interactive mode, `run` **does not** leave the geovisor serving
 when it finishes (that would hang CI); add `--serve` if you want it.
 
+### Ground Control Points (`--gcp`, 3D Mode Only)
+
+`./raptor run` also accepts surveyed Ground Control Points in 3D ODM mode:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--gcp <file>` | `None` | Path to an ODM-format `gcp_list.txt` file for 3D bundle adjustment alongside RTK/MRK poses (`--mode 3d`, `rgb+thermal`, `rgb`, `thermal`, or `none`). Rejected fail-fast on `2.5d` (Zenith) and `--reuse-odm`. |
+| `--gcp-vertical-datum <datum>` | `unspecified` | Declared vertical datum of GCP `Z` heights: `unspecified`, `orthometric`, or `ellipsoidal`. Requires `--gcp`. |
+| `--gcp-on-insufficient <action>` | `ask` | Policy when any active sensor has `< 3` non-collinear GCPs or `< 2` photos/GCP: `ask` (interactive `[s/i/a]` prompt on TTY; fails in non-interactive runs), `skip` (run that sensor RTK/GPS-only), or `include` (force inclusion if `>= 1` usable observation exists). Requires `--gcp`. |
+
+#### Format, Fusion & Multi-Sensor Rules
+* **`gcp_list.txt` format:** UTF-8 plain text (`<= 5 MiB`; blank lines and `#` comments ignored). Line 1 is the ODM CRS header (`EPSG:<code>`, `WGS84 UTM <1..60><N|S>`, or a `+proj=...` PROJ4 string; bare `WGS84` is invalid). Coordinates follow traditional GIS axis order **`X = Easting/Lon`, `Y = Northing/Lat`**, including **`EPSG:9377`** (MAGNA-SIRGAS / Origen-Nacional) and `EPSG:4326` (`X ∈ [-180, 180]`, `Y ∈ [-90, 90]`). Observation lines have whitespace-separated columns: `geo_x geo_y geo_z im_x im_y image_name [gcp_name]`, where `im_x, im_y >= 0`, `image_name` is a basename (no path separators), and identical `gcp_name` labels must share identical `(geo_x, geo_y, geo_z)`.
+* **RTK/MRK fusion:** ODM runs with `--gcp <staged_gcp_list.txt> --force-gps` (never `--use-exif`), relying on OpenSfM `bundle_compensate_gps_bias: yes` to absorb systematic vertical datum shifts (ellipsoidal↔orthometric) between camera RTK/MRK poses and GCPs.
+* **Multi-sensor matching & DSM isolation:** Observations are matched independently per active sensor: exact basename for RGB and D-band (`*_D.JPG`); exact or `.jpg/.jpeg` → `.tif` remapping with whitespace-to-`_` stem normalization for `dji_dirp` thermal; and primary band only for multispectral (`RGB` → `_MS_G.TIF` → `_MS_B.TIF` → first `_MS_<X>.TIF`; secondary-band rows are dropped with a warning). Disambiguated folder collisions (`__<filename>`) require the exact disambiguated name. If a non-RGB sensor's GCP anchor state differs from `rgb_odm`, edge trimming bypasses `outputs/dsm.tif` and falls back to that sensor's own `odm_dem/dsm.tif` or sparse OpenSfM cloud to avoid mixing vertical datums.
+* **Geometric minimum & subsampling:** Each sensor needs **`>= 3` unique non-collinear GCPs** (`l2/l1 >= 1e-4` on XY covariance) with **`>= 2` image observations** each (warnings fire below `5` GCPs or `< 3` observations/GCP). Under `--subsample N`, captures matching `gcp_list.txt` filenames/stems are pinned so GCP frames are never dropped.
+* **Vertical datum safety & residual reporting:** The vertical datum export guard applies to **every** GCP-anchored vertical product (`outputs/dsm.tif` and all 4 `outputs/point_cloud_<sensor>.copc.laz`, including thermal and D-band), persisted via per-product sidecars (`outputs/*.vertical.json`) and committed project provenance (`processing/<proj>/.raptor_gcp_used.json`). Exporting any selected vertical product with `EXPORT_VERTICAL_DATUM=egm96` or `geoid:*` is blocked (fail-closed on unknown/corrupt provenance) unless `--gcp-vertical-datum ellipsoidal` was explicitly declared (preventing double geoid subtraction). Post-ODM reporting writes **non-independent fit residuals** (no CE90/LE90) to `outputs/gcp_summary.json`, `outputs/ground_control_points.geojson` (exportable via `gcps`), `reporte_emergencia.html`, and `run_summary.json`.
+* **Webapp 3D support:** The interactive webapp supports `gcp_list.txt` upload, syntax and per-sensor validation, vertical datum and insufficient-GCP policy selection, and residual reporting for 3D missions.
+
 > **Note:** the image's default `CMD` is `webapp`. For the batch pipeline
 > you need to pass `run` as an explicit argument. `./raptor run` already
 > does this; see "Manual use with `docker run`" below if you invoke Docker
@@ -574,7 +592,10 @@ Useful environment variables (`-e VAR=value`):
 | `EXPORT_RASTER_FORMAT` | `cog` | `cog` \| `gtiff` |
 | `EXPORT_VECTOR_FORMAT` | `geojson` | `geojson` \| `gpkg` \| `shp` \| `kml` |
 | `EXPORT_EPSG` | `source` | Output EPSG, or `source` to skip reprojecting |
-| `EXPORT_VERTICAL_DATUM` | `ellipsoidal` | `ellipsoidal` \| `egm96` (EGM96 shifts Z/DSM to orthometric when geo-referenced) |
+| `EXPORT_VERTICAL_DATUM` | `ellipsoidal` | `ellipsoidal` \| `egm96` (EGM96 shifts Z/DSM to orthometric when geo-referenced; blocked when DSM has GCPs unless `GCP_VERTICAL_DATUM=ellipsoidal`) |
+| `GCP_FILE` | - | Path inside container to `gcp_list.txt` for 3D ODM bundle adjustment (`--mode 3d` only; incompatible with `2.5d` and `SKIP_ODM=1`) |
+| `GCP_VERTICAL_DATUM` | `unspecified` | `unspecified` \| `orthometric` \| `ellipsoidal`. Declared vertical datum of GCP `Z` coordinates |
+| `GCP_ON_INSUFFICIENT` | `ask` | `ask` \| `skip` \| `include`. Policy when any sensor has `< 3` non-collinear GCPs or `< 2` photos/GCP |
 | `RAPTOR_OPTIMIZE_DISK` | `1` | `1` = pass `--optimize-disk-space` (Phase 2 / `--fast-orthophoto`) + purge intermediates after export (`prepare_dband_odm.py` stages MakerNote-stripped copies via `cp --reflink=auto`, zero-cost CoW on btrfs/XFS or full copy on ext4); `0` = keep all ODM intermediates (rebuilds cleanly if prior run was purged) |
 | `RAPTOR_FORCE_ODM` | `0` | `1` = ignore `.raptor_odm_ok` reuse signature and force ODM rebuild |
 | `RAPTOR_CAMERA_SEED` | `1` | `1` = seed OpenSfM Brown-Conrady intrinsics via `--cameras` from DJI M3T factory parameters (from Terra AT calibration across two M3T units) or XMP `DewarpData` (`DewarpFlag=0`), preventing nadir focal-depth drift under OpenSfM's default focal prior while keeping fine auto-calibration enabled (existing `.raptor_odm_ok` caches without `camseed` rebuild once when enabled); `0` = disable |
@@ -611,7 +632,7 @@ docker run --gpus all \
 ```
 
 Available products: `rgb`, `thermal`, `dsm`, `multispectral`, `indices`,
-`classes`, `confidence`, `flight_path`, `situation`, `pointclouds`
+`classes`, `confidence`, `flight_path`, `gcps`, `situation`, `pointclouds`
 (includes D band if it ran) (or `all`). Whichever the mission didn't
 generate are skipped without failing.
 
@@ -944,7 +965,6 @@ docker run --rm -p 8080:8080 -v $PWD/geovisor/tiles:/app/geovisor/tiles \
 
 ## Future Development
 
-- **Ground Control Points (GCPs):** Ingest surveyed ground targets (`gcp_list.txt`) alongside direct camera RTK/MRK poses during 3D bundle adjustment.
 - **Raw RINEX PPK Post-Processing:** Run kinematic base/rover post-processing directly from `.obs`/`.nav` RINEX logs when flights lack real-time `RtkFlag=50` EXIF/XMP or pre-solved `Q=50` `*Timestamp.MRK` camera solutions.
 - **Covariance-Weighted 2.5D Adjustment (`Zenith`):** Propagate per-frame RTK/PPK accuracy weights into Level 1 `Zenith` 2.5D pose refinement (currently applied in the Level 2 3D OpenDroneMap bundle adjustment).
 

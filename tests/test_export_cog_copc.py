@@ -145,15 +145,36 @@ class TestFalloEnConversion:
 
 
 class TestAlDia:
-    def test_destino_mas_nuevo_esta_al_dia(self, mision):
+    def test_destino_mas_nuevo_con_sidecar_esta_al_dia(self, mision):
+        import json
+
         open("a", "wb").write(b"x")
         open("b", "wb").write(b"x")
+        open("b.vertical.json", "w", encoding="utf-8").write(
+            json.dumps({"schema": 1, "sensor": "rgb", "gcp_applied": False, "vertical_datum": "ellipsoidal"})
+        )
         os.utime("b", (os.path.getmtime("a") + 10, os.path.getmtime("a") + 10))
         assert export_copc._al_dia("a", "b") is True
 
-    def test_destino_mas_viejo_no_esta_al_dia(self, mision):
+    def test_destino_sin_sidecar_o_en_publishing_no_esta_al_dia(self, mision):
+        import json
+
         open("a", "wb").write(b"x")
         open("b", "wb").write(b"x")
+        os.utime("b", (os.path.getmtime("a") + 10, os.path.getmtime("a") + 10))
+        assert export_copc._al_dia("a", "b") is False
+
+        open("b.vertical.json", "w", encoding="utf-8").write(json.dumps({"schema": 1, "state": "publishing"}))
+        assert export_copc._al_dia("a", "b") is False
+
+    def test_destino_mas_viejo_no_esta_al_dia(self, mision):
+        import json
+
+        open("a", "wb").write(b"x")
+        open("b", "wb").write(b"x")
+        open("b.vertical.json", "w", encoding="utf-8").write(
+            json.dumps({"schema": 1, "sensor": "rgb", "gcp_applied": False, "vertical_datum": "ellipsoidal"})
+        )
         os.utime("b", (os.path.getmtime("a") - 10, os.path.getmtime("a") - 10))
         assert export_copc._al_dia("a", "b") is False
 
@@ -227,9 +248,14 @@ class TestExportCopc:
         assert len(llamadas) == 1, "el modo explícito no debe saltear por idempotencia"
 
     def test_modo_de_seguridad_saltea_lo_que_esta_al_dia(self, mision, monkeypatch, proyecto, capsys):
+        import json
+
         src = proyecto("rgb")
         dst = os.path.join("outputs", export_copc.PROJECTS["rgb"][1])
         open(dst, "wb").write(b"copc-viejo")
+        open(f"{dst}.vertical.json", "w", encoding="utf-8").write(
+            json.dumps({"schema": 1, "sensor": "rgb", "gcp_applied": False, "vertical_datum": "ellipsoidal"})
+        )
         os.utime(dst, (os.path.getmtime(src) + 1000,) * 2)
         llamadas = self._fake_pdal(monkeypatch)
         monkeypatch.setattr("sys.argv", ["export_copc.py"])

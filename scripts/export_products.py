@@ -21,10 +21,22 @@ Uso: python3 scripts/export_products.py
 import json
 import math
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gcp_utils import (  # noqa: E402
+    format_blocked_vertical_reason,
+    product_blocks_geoid,
+    product_manifest_vertical_label,
+    read_product_vertical_provenance,
+)
 
 try:
     import numpy as np
@@ -61,6 +73,7 @@ CATALOG = {
         [f"{OUTPUTS}/area_afectada_experto.geojson", f"{OUTPUTS}/area_afectada.geojson"],
     ),
     "flight_path": ("Ruta de vuelo", "vector", [f"{OUTPUTS}/flight_path.geojson"]),
+    "gcps": ("Puntos de control (GCP)", "vector", [f"{OUTPUTS}/ground_control_points.geojson"]),
     "situation": ("Resumen de situación (JSON)", "copia", [f"{OUTPUTS}/situation.json"]),
     "pointclouds": (
         "Nubes de puntos",
@@ -124,7 +137,7 @@ def parse_vertical_datum(raw):
     """
     val = (raw or "").strip()
     low = val.lower()
-    if not low or low in ("ellipsoidal", "source", "wgs84"):
+    if not low or low in ("ellipsoidal", "source", "wgs84", "none"):
         return {"kind": "ellipsoidal", "label": "ellipsoidal", "grid": None, "offset": 0.0}
     if low == "egm96":
         grid = _find_egm96_grid()
@@ -507,20 +520,51 @@ def main():
             print(f"❌ ERROR: EPSG '{epsg_raw}' inválido o desconocido: {exc}")
             return 1
 
+    src_outputs = os.environ.get("RAPTOR_EXPORT_SOURCE_DIR", "").strip() or OUTPUTS
+
+    # Resuelve primero los archivos fuente presentes para evaluar procedencia vertical
+    # exclusivamente sobre los productos 3D reales que se van a exportar.
+    presentes_por_clave = {}
+    outputs_prefix = f"{OUTPUTS}/"
+    for key in keys:
+        _label, _kind, sources = CATALOG[key]
+        resolved_sources = [
+            os.path.join(src_outputs, s[len(outputs_prefix) :])
+            if (src_outputs != OUTPUTS and s.startswith(outputs_prefix))
+            else s
+            for s in sources
+        ]
+        presentes = [s for s in resolved_sources if os.path.isfile(s)]
+        if key == "area":
+            presentes = presentes[:1]
+        presentes_por_clave[key] = presentes
+
+    present_vertical_files = [
+        *(presentes_por_clave.get("dsm", []) if "dsm" in keys else []),
+        *(presentes_por_clave.get("pointclouds", []) if "pointclouds" in keys else []),
+    ]
+    prov_por_archivo = {
+        src: read_product_vertical_provenance(Path(src), outputs_dir=src_outputs) for src in present_vertical_files
+    }
+    blocked_present = {
+        os.path.basename(src): prov for src, prov in prov_por_archivo.items() if product_blocks_geoid(prov)
+    }
+
+    raw_vdatum = os.environ.get("EXPORT_VERTICAL_DATUM", "")
+    raw_vdatum_low = raw_vdatum.strip().lower()
+    if blocked_present and (raw_vdatum_low == "egm96" or raw_vdatum_low.startswith("geoid:")):
+        print(f"❌ ERROR: {format_blocked_vertical_reason(blocked_present)}")
+        return 1
+
     try:
-        vdatum = parse_vertical_datum(os.environ.get("EXPORT_VERTICAL_DATUM", ""))
+        vdatum = parse_vertical_datum(raw_vdatum)
     except ValueError as exc:
         print(f"❌ ERROR: {exc}")
         return 1
 
-    # Validación previa al bucle para no dejar entregas parciales sin manifiesto.
-    presentes_por_clave = {}
-    for key in keys:
-        _label, _kind, sources = CATALOG[key]
-        presentes = [s for s in sources if os.path.isfile(s)]
-        if key == "area":
-            presentes = presentes[:1]
-        presentes_por_clave[key] = presentes
+    if blocked_present and vdatum["kind"] in ("egm96", "geoid"):
+        print(f"❌ ERROR: {format_blocked_vertical_reason(blocked_present)}")
+        return 1
 
     if vdatum["kind"] != "ellipsoidal" and presentes_por_clave.get("pointclouds") and _find_pdal() is None:
         print(f"❌ ERROR: EXPORT_VERTICAL_DATUM={vdatum['label']} para nubes COPC requiere pdal y no se encontró.")
@@ -532,19 +576,34 @@ def main():
         print(f"❌ ERROR: no se pudo crear la carpeta de exportación '{export_dir}': {exc}")
         return 1
 
+    def _entry_vertical_label(src_path):
+        if vdatum["kind"] in ("ellipsoidal", "none"):
+            return product_manifest_vertical_label(prov_por_archivo[src_path], default_label=vdatum["label"])
+        return vdatum["label"]
+
+    planned_vlabels = [_entry_vertical_label(s) for s in present_vertical_files]
+    distinct_planned = list(dict.fromkeys(planned_vlabels))
+    if len(distinct_planned) == 1:
+        effective_vlabel = distinct_planned[0]
+    elif len(distinct_planned) >= 2:
+        effective_vlabel = "mixed"
+    else:
+        effective_vlabel = vdatum["label"]
+
     crs_label = f"EPSG:{epsg} ({_srs_from_epsg(epsg).GetName()})" if epsg else "la de la misión (sin reproyectar)"
     print(f"  destino : {export_dir}")
     print(f"  CRS     : {crs_label}")
-    print(f"  vertical: {vdatum['label']}")
+    print(f"  vertical: {effective_vlabel}")
     print(f"  formatos: ráster={raster_fmt} · vectorial={vector_fmt}")
 
     manifest = {
         "crs": f"EPSG:{epsg}" if epsg else "origen",
-        "vertical_datum": vdatum["label"],
+        "vertical_datum": effective_vlabel,
         "raster_format": raster_fmt,
         "vector_format": vector_fmt,
         "archivos": [],
     }
+    exported_vlabels = []
     n_ok = n_skip = 0
     for key in keys:
         label, kind, _sources = CATALOG[key]
@@ -585,11 +644,21 @@ def main():
                 "mb": round(size_mb, 1),
             }
             if key in ("dsm", "pointclouds"):
-                entry["vertical_datum"] = vdatum["label"]
+                ev_lbl = _entry_vertical_label(src)
+                entry["vertical_datum"] = ev_lbl
+                if ev_lbl not in exported_vlabels:
+                    exported_vlabels.append(ev_lbl)
             if key == "pointclouds" and vdatum["kind"] in ("egm96", "geoid"):
                 entry["vertical_method"] = "constant_N_at_centroid"
             manifest["archivos"].append(entry)
             n_ok += 1
+
+    if len(exported_vlabels) == 1:
+        manifest["vertical_datum"] = exported_vlabels[0]
+    elif len(exported_vlabels) >= 2:
+        manifest["vertical_datum"] = "mixed"
+    else:
+        manifest["vertical_datum"] = vdatum["label"]
 
     manifest_path = os.path.join(export_dir, "export_manifest.json")
     fd_m, tmp_manifest = tempfile.mkstemp(prefix=".manifest_", suffix=".json", dir=export_dir)

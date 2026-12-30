@@ -78,11 +78,131 @@ def _esc(v):
     return html.escape(str(v)) if v is not None else "—"
 
 
+def _fmt_m(val, signed=False):
+    if val is None or isinstance(val, bool):
+        return "—"
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return _esc(val)
+    if not (f == f and abs(f) != float("inf")):
+        return "—"
+    return _esc(f"{f:+.3f}" if signed else f"{f:.3f}")
+
+
+_VDATUM_LABELS = {
+    "orthometric": "Ortométrico (orthometric)",
+    "ellipsoidal": "Elipsoidal (ellipsoidal)",
+    "unspecified": "No especificado (unspecified)",
+    "mixed": "Mixto por sensor (mixed)",
+}
+
+
+def _render_gcp_section(gcp):
+    """Renderiza la sección ejecutiva 'Amarre con puntos de control (GCP)' (`M9`, `M10`, `M3`)."""
+    if not isinstance(gcp, dict) or not gcp.get("enabled"):
+        return ""
+
+    crs_raw = gcp.get("crs")
+    if isinstance(crs_raw, dict):
+        crs_raw = crs_raw.get("raw")
+    vdatum_key = str(gcp.get("vertical_datum") or "unspecified").strip().lower()
+    vdatum_txt = _VDATUM_LABELS.get(vdatum_key, vdatum_key or "unspecified")
+    fusion_txt = "Activa — compensación de sesgo GPS (--force-gps)" if gcp.get("force_gps", True) else "Solo GCP"
+
+    applied = [s for s in (gcp.get("applied_sensors") or []) if isinstance(s, str)]
+    skipped = [s for s in (gcp.get("skipped_sensors") or []) if isinstance(s, str)]
+    sensors_map = gcp.get("sensors") if isinstance(gcp.get("sensors"), dict) else {}
+
+    gcp_avisos = []
+    if gcp.get("low_count_override") or any(
+        isinstance(sensors_map.get(s), dict) and sensors_map[s].get("low_count_override") for s in applied
+    ):
+        gcp_avisos.append(
+            "⚠ Geometría GCP insuficiente incluida por decisión explícita (&lt; 3 puntos triangulables o "
+            "distribución colineal): riesgo de degradación geométrica en el bloque (hasta ~6 m XY / ~25 m Z "
+            "con compensación de sesgo GPS)."
+        )
+    if applied and skipped:
+        gcp_avisos.append(
+            f"⚠ Marco mixto entre sensores: {_esc(', '.join(applied))} amarrado(s) con GCP; "
+            f"{_esc(', '.join(skipped))} procesado(s) en marco RTK/GPS sin GCP (sus cotas y desplazamientos "
+            "horizontales pueden diferir)."
+        )
+    elif not applied and skipped:
+        gcp_avisos.append(
+            f"⚠ Ningún sensor activo aplicó GCP ({_esc(', '.join(skipped))}); toda la misión corrió en marco RTK/GPS."
+        )
+    if vdatum_key == "mixed":
+        gcp_avisos.append(
+            "⚠ Datum vertical GCP mixto entre sensores: verifique el datum declarado de cada sensor en la tabla "
+            "antes de combinar cotas o nubes de puntos."
+        )
+
+    avisos_block = "".join(f'<div class="aviso">{a}</div>' for a in gcp_avisos)
+
+    sensor_rows = ""
+    point_rows = ""
+    for sensor in applied:
+        sdata = sensors_map.get(sensor) if isinstance(sensors_map.get(sensor), dict) else {}
+        s_vd_raw = str(sdata.get("vertical_datum") or "").strip().lower()
+        if not s_vd_raw:
+            s_vd_raw = vdatum_key if vdatum_key in ("orthometric", "ellipsoidal", "unspecified") else "unspecified"
+        s_vd_txt = _VDATUM_LABELS.get(s_vd_raw, s_vd_raw or "unspecified")
+        pts = sdata.get("points") if isinstance(sdata.get("points"), list) else []
+        usados = sdata.get("used_points")
+        if usados is None:
+            usados = len(pts) if pts else sdata.get("triangulable_points", 0)
+        entregados = sdata.get("submitted_unique_points")
+        rmse = sdata.get("rmse")
+        if not isinstance(rmse, dict):
+            gerr = sdata.get("gcp_errors")
+            rmse = gerr.get("error") if isinstance(gerr, dict) and isinstance(gerr.get("error"), dict) else {}
+
+        sensor_rows += (
+            f"<tr><td>{_esc(sensor)}</td>"
+            f"<td>{_esc(s_vd_txt)}</td>"
+            f"<td>{_esc(usados)} / {_esc(entregados)}</td>"
+            f"<td>{_fmt_m(rmse.get('x'))}</td>"
+            f"<td>{_fmt_m(rmse.get('y'))}</td>"
+            f"<td>{_fmt_m(rmse.get('z'))}</td>"
+            f"<td>{_fmt_m(rmse.get('xy'))}</td>"
+            f"<td>{_fmt_m(rmse.get('xyz'))}</td></tr>"
+        )
+
+        for pt in pts:
+            if not isinstance(pt, dict):
+                continue
+            point_rows += (
+                f"<tr><td>{_esc(pt.get('id'))}</td>"
+                f"<td>{_esc(sensor)}</td>"
+                f"<td>{_esc(pt.get('n_obs'))}</td>"
+                f"<td>{_fmt_m(pt.get('error_x'), signed=True)}</td>"
+                f"<td>{_fmt_m(pt.get('error_y'), signed=True)}</td>"
+                f"<td>{_fmt_m(pt.get('error_z'), signed=True)}</td>"
+                f"<td>{_fmt_m(pt.get('error_xyz'))}</td></tr>"
+            )
+
+    if not sensor_rows:
+        sensor_rows = "<tr><td colspan=8>Sin sensores amarrados con GCP en esta corrida</td></tr>"
+    if not point_rows:
+        point_rows = "<tr><td colspan=7>Sin residuales por punto disponibles</td></tr>"
+
+    return f"""
+<h2>Amarre con puntos de control (GCP)</h2>
+<p class="meta"><strong>Métrica reportada:</strong> Residual de ajuste interno (no independiente) — los GCP intervinieron en el ajuste fotogramétrico y no constituyen puntos de control independientes · <strong>CRS GCP:</strong> {_esc(crs_raw)} · <strong>Datum vertical declarado:</strong> {_esc(vdatum_txt)} · <strong>Fusión RTK/MRK:</strong> {_esc(fusion_txt)}</p>
+{avisos_block}
+<table><tr><th>Sensor</th><th>Datum vertical</th><th>Puntos (usados / entregados)</th><th>RMSE X (m)</th><th>RMSE Y (m)</th><th>RMSE Z (m)</th><th>RMSE XY (m)</th><th>RMSE XYZ (m)</th></tr>{sensor_rows}</table>
+<table style="margin-top:8px"><tr><th>ID</th><th>Sensor</th><th>Obs.</th><th>ΔX (m)</th><th>ΔY (m)</th><th>ΔZ (m)</th><th>ΔXYZ (m)</th></tr>{point_rows}</table>"""
+
+
 def main():
     sit = _read_json("outputs/situation.json") or {}
     cov = _read_json("outputs/coverage.json") or {}
     fq = _read_json("outputs/flight_quality.json") or {}
     resumen = _read_json("outputs/run_summary.json") or {}
+    gcp = _read_json("outputs/gcp_summary.json")
+    gcp_html = _render_gcp_section(gcp)
 
     # ── Tarjetas ejecutivas ─────────────────────────────────────────────
     if sit:
@@ -171,7 +291,7 @@ def main():
 <h2>Cobertura vs. área volada ({_esc(cov.get("area_volada_km2"))} km² volados)</h2>
 <table><tr><th>Producto</th><th>% del área volada con dato</th></tr>{cov_rows}</table>
 <h2>Calidad del levantamiento</h2>
-<p class="meta">{_esc(fq.get("calidad"))} · solape p50 {_esc(fq.get("solape_p50"))}% · velocidad media {_esc(fq.get("velocidad_media_ms"))} m/s</p>
+<p class="meta">{_esc(fq.get("calidad"))} · solape p50 {_esc(fq.get("solape_p50"))}% · velocidad media {_esc(fq.get("velocidad_media_ms"))} m/s</p>{gcp_html}
 <h2>Productos</h2>
 <table><tr><th>Producto</th><th>GSD</th><th>CRS</th><th>Cobertura del ráster</th></tr>{prods_rows}</table>
 {imgs_html}

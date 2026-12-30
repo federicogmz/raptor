@@ -1002,6 +1002,24 @@ cd raptor
               <td><strong>URGENCY MODE:</strong> Process 1 out of every <em>N</em> photos (N &ge; 2, e.g. 3). Cuts SfM reconstruction time by ~3&times; in rugged terrain. Original source files remain untouched.</td>
             </tr>
             <tr data-cat="Processing">
+              <td><code>--gcp FILE</code></td>
+              <td><span class="nav-badge">Processing</span></td>
+              <td><code>None</code></td>
+              <td>ODM-format <code>gcp_list.txt</code> file for 3D bundle adjustment alongside RTK/MRK poses (3D ODM mode only; rejected fail-fast on <code>2.5d</code> and <code>--reuse-odm</code>).</td>
+            </tr>
+            <tr data-cat="Processing">
+              <td><code>--gcp-vertical-datum DATUM</code></td>
+              <td><span class="nav-badge">Processing</span></td>
+              <td><code>unspecified</code></td>
+              <td>Vertical datum of <code>Z</code> heights in <code>gcp_list.txt</code>: <code>unspecified</code>, <code>orthometric</code>, or <code>ellipsoidal</code> (requires <code>--gcp</code>; non-ellipsoidal blocks EGM96/geoid export shifts).</td>
+            </tr>
+            <tr data-cat="Processing">
+              <td><code>--gcp-on-insufficient ACTION</code></td>
+              <td><span class="nav-badge">Processing</span></td>
+              <td><code>ask</code></td>
+              <td>Action when any active sensor has &lt; 3 non-collinear GCPs or &lt; 2 observations/GCP: <code>ask</code>, <code>skip</code>, or <code>include</code> (requires <code>--gcp</code>).</td>
+            </tr>
+            <tr data-cat="Processing">
               <td><code>--reuse-odm</code></td>
               <td><span class="nav-badge">Processing</span></td>
               <td><code>false</code></td>

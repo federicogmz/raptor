@@ -89,6 +89,7 @@ class TestBackendCoincideConElModal:
             "export_raster_format",
             "export_vector_format",
             "export_epsg",
+            "export_vertical_datum",
         ],
     )
     def test_los_campos_del_modal_existen_en_export(self, campo):
@@ -96,3 +97,16 @@ class TestBackendCoincideConElModal:
         backend = open(os.path.join(REPO, "webapp", "main.py"), encoding="utf-8").read()
         assert f"'{campo}'" in js or f'"{campo}"' in js, f"el modal no manda {campo}"
         assert f"{campo}:" in backend, f"/export no recibe {campo}"
+
+    def test_producto_gcps_y_campos_gcp_coinciden_entre_ui_y_backend(self):
+        js = _js()
+        backend = open(os.path.join(REPO, "webapp", "main.py"), encoding="utf-8").read()
+        assert '"gcps"' in backend and "gcps:" in js
+        for clave in ("gcp_blocks_geoid", "gcp_blocks_geoid_reason", "gcp_vertical_datum"):
+            assert f'"{clave}"' in backend
+            assert clave in js
+        for campo in ("gcp_vertical_datum", "gcp_on_insufficient"):
+            assert f"'{campo}'" in js or f'"{campo}"' in js
+            assert f"{campo}:" in backend
+        assert "/gcp-datum" in js and "/gcp-datum" in backend
+        assert "needs_gcp_decision" in js and '"needs_gcp_decision"' in backend

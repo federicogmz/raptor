@@ -492,6 +492,32 @@ select.in{cursor:pointer}
 .confirm-foot{display:flex;justify-content:flex-end;gap:10px;padding:14px 20px;
   border-top:1px solid var(--bd);background:var(--bg3)}
 
+/* ── Accesibilidad y bloque GCP ───────────────────────────────────── */
+.visually-hidden{position:absolute;clip-path:inset(50%);overflow:hidden;
+  width:1px;height:1px;margin:-1px;padding:0;border:0;white-space:nowrap}
+.gcp-file-wrap{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;position:relative}
+.gcp-file-wrap input[type=file]:focus-visible + label{outline:2px solid var(--ac);outline-offset:2px}
+.gcp-fieldset{border:0;padding:0;margin:14px 0 0}
+.gcp-fieldset legend{font-size:.78rem;font-weight:700;color:var(--tx2);margin-bottom:8px;display:block}
+.gcp-card{margin-top:12px;background:var(--bg);border:1px solid var(--bd);border-radius:var(--r-md);
+  padding:14px 16px;font-size:.82rem;line-height:1.5}
+.gcp-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.gcp-card-title{font-weight:700;color:var(--tx)}
+.gcp-card-meta{font-size:.76rem;color:var(--tx2);font-variant-numeric:tabular-nums}
+.gcp-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.gcp-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;
+  font-size:.72rem;font-weight:700;border:1px solid var(--bd);background:var(--bg2);color:var(--tx2)}
+.gcp-badge.ok{background:var(--note-ok-bg);border-color:var(--note-ok-bd);color:var(--note-ok-tx)}
+.gcp-badge.warn{background:var(--note-warn-bg);border-color:var(--note-warn-bd);color:var(--note-warn-tx)}
+.gcp-badge.err{background:var(--note-err-bg);border-color:var(--note-err-bd);color:var(--note-err-tx)}
+.gcp-badge.muted{color:var(--tx3)}
+.gcp-list{margin:8px 0 0 18px;font-size:.78rem;line-height:1.5}
+.gcp-list li{margin-bottom:3px}
+.badge.gcp{background:var(--sel-bg);color:var(--ac);border:1px solid var(--note-info-bd)}
+.gcp-dec-foot{display:flex;flex-direction:column;gap:8px;padding:14px 20px;
+  border-top:1px solid var(--bd);background:var(--bg3)}
+.gcp-dec-foot .btn{width:100%;justify-content:center}
+
 @media (prefers-reduced-transparency: reduce){
   header{background:var(--bg2);backdrop-filter:none;-webkit-backdrop-filter:none}
 }
@@ -762,6 +788,19 @@ select.in{cursor:pointer}
                 </div>
               </div>
             </div>
+            <div id="warn-25d-gcp" class="note warn hidden" style="margin-top:10px" role="status" aria-live="polite">
+              <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg></span>
+              <div>
+                <div style="font-weight:700" data-i18n="setup.gcp.warn25d.t">GCP file attached (3D mode only)</div>
+                <div style="font-size:12px;color:var(--tx2);margin-top:2px" data-i18n="setup.gcp.warn25d.d">
+                  Ground Control Points only apply to 3D ODM reconstruction. Switch back to 3D mode or remove the attached GCP file to run 2.5D.
+                </div>
+                <div class="row" style="margin-top:8px">
+                  <button type="button" class="btn sm primary" onclick="switchTo3dMode()" data-i18n="setup.gcp.warn25d.switch3d">Switch to 3D</button>
+                  <button type="button" class="btn sm" onclick="removeGcpFile()" data-i18n="setup.gcp.remove">Remove GCP</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Opciones exclusivas de 3D (ODM) -->
@@ -798,6 +837,59 @@ select.in{cursor:pointer}
                 <span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"
                       aria-live="polite" id="quality-note-live"></span>
               </div>
+            </div>
+
+            <!-- Puntos de control terrestre (GCP) — Opcional, solo modo 3D ODM -->
+            <div class="form-section" id="blk-gcp">
+              <div class="section-label">
+                <svg class="ic" aria-hidden="true"><use href="#i-map"/></svg> <span data-i18n="setup.gcp.label">Ground Control Points (GCP) — Optional</span>
+              </div>
+              <p class="hint" id="gcp-format-hint" style="margin-top:0" data-i18n-html="setup.gcp.formatHint">
+                ODM format (UTF-8, max 5 MiB): line 1 = <code>CRS</code> (e.g. <code>EPSG:9377</code> or <code>WGS84 UTM 18N</code>), then <code>X Y Z px py image [id]</code> per observation.
+              </p>
+              <div class="gcp-file-wrap">
+                <input type="file" id="gcp-file" name="gcp_file" accept=".txt,.gcp" class="visually-hidden"
+                       aria-describedby="gcp-format-hint" aria-invalid="false" onchange="uploadGcpFile(this)">
+                <label for="gcp-file" class="btn sm" id="gcp-file-label">
+                  <svg class="ic" aria-hidden="true"><use href="#i-upload"/></svg>
+                  <span id="gcp-file-btn-txt" data-i18n="setup.gcp.upload">Upload gcp_list.txt</span>
+                </label>
+                <button type="button" class="btn sm ghost hidden" id="gcp-remove-btn" onclick="removeGcpFile()">
+                  <svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>
+                  <span data-i18n="setup.gcp.remove">Remove GCP</span>
+                </button>
+              </div>
+              <div id="gcp-err" class="note err hidden" role="alert">
+                <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg></span>
+                <div id="gcp-err-t"></div>
+              </div>
+              <fieldset class="gcp-fieldset hidden" id="gcp-datum-fs">
+                <legend data-i18n="setup.gcp.datum.legend">Vertical datum of GCP heights (Z)</legend>
+                <div class="opts">
+                  <div class="opt on" id="o-gcp-vd-unspecified">
+                    <input type="radio" id="gcp-vd-unspecified" name="gcp_vertical_datum" value="unspecified" checked onchange="onGcpDatumChange(this.value)">
+                    <label for="gcp-vd-unspecified" style="cursor:pointer;flex:1">
+                      <div class="ot" data-i18n="setup.gcp.datum.unspecified.t">Unspecified (keep GCP datum)</div>
+                      <div class="od" data-i18n="setup.gcp.datum.unspecified.d">Preserves GCP heights as provided and blocks double geoid conversion on export.</div>
+                    </label>
+                  </div>
+                  <div class="opt" id="o-gcp-vd-orthometric">
+                    <input type="radio" id="gcp-vd-orthometric" name="gcp_vertical_datum" value="orthometric" onchange="onGcpDatumChange(this.value)">
+                    <label for="gcp-vd-orthometric" style="cursor:pointer;flex:1">
+                      <div class="ot" data-i18n="setup.gcp.datum.orthometric.t">Orthometric (MSL / geoid)</div>
+                      <div class="od" data-i18n="setup.gcp.datum.orthometric.d">Heights are already above mean sea level (e.g. GEOCOL/EGM96). Geoid conversion stays blocked on export.</div>
+                    </label>
+                  </div>
+                  <div class="opt" id="o-gcp-vd-ellipsoidal">
+                    <input type="radio" id="gcp-vd-ellipsoidal" name="gcp_vertical_datum" value="ellipsoidal" onchange="onGcpDatumChange(this.value)">
+                    <label for="gcp-vd-ellipsoidal" style="cursor:pointer;flex:1">
+                      <div class="ot" data-i18n="setup.gcp.datum.ellipsoidal.t">Ellipsoidal (WGS84)</div>
+                      <div class="od" data-i18n="setup.gcp.datum.ellipsoidal.d">Heights are ellipsoidal above WGS84; geoid conversion remains available on export.</div>
+                    </label>
+                  </div>
+                </div>
+              </fieldset>
+              <div id="gcp-status" class="hidden" role="status" aria-live="polite"></div>
             </div>
           </div>
 
@@ -882,6 +974,10 @@ select.in{cursor:pointer}
           <div class="bl" data-i18n="rail.products">Products</div>
           <ul class="rail-list" id="rail-products"></ul>
         </div>
+        <div class="rail-block hidden" id="rail-gcp-block">
+          <div class="bl" data-i18n="rail.gcp">Control points (GCP)</div>
+          <div class="rail-line"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg><span id="rail-gcp-txt"></span></div>
+        </div>
       </div>
     </aside>
 
@@ -929,8 +1025,29 @@ select.in{cursor:pointer}
     </div>
     <div class="confirm-body" id="confirm-body"></div>
     <div class="confirm-foot">
-      <button class="btn" onclick="closeConfirm()" data-i18n="btn.cancel">Cancel</button>
-      <button class="btn danger" id="confirm-ok" onclick="confirmDelete()" data-i18n="btn.delete">Delete</button>
+      <button type="button" class="btn" onclick="closeConfirm()" data-i18n="btn.cancel">Cancel</button>
+      <button type="button" class="btn danger" id="confirm-ok" onclick="confirmDelete()" data-i18n="btn.delete">Delete</button>
+    </div>
+  </div>
+</div>
+
+<!-- Decisión interactiva ante geometría GCP insuficiente (409 en /start) -->
+<div class="confirm-overlay" id="gcp-decision-overlay" onclick="if(event.target===this)closeGcpDecision()">
+  <div class="confirm" role="dialog" aria-modal="true" aria-labelledby="gcp-dec-title" style="max-width:480px">
+    <div class="confirm-head">
+      <span class="pt" id="gcp-dec-title">
+        <svg class="ic" style="color:var(--warn)" aria-hidden="true"><use href="#i-warn"/></svg>
+        <span data-i18n="gcp.dec.title">Insufficient GCP geometry</span>
+      </span>
+      <button type="button" class="x" onclick="closeGcpDecision()" title="Close" data-i18n-title="btn.close" aria-label="Close">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="confirm-body" id="gcp-dec-body"></div>
+    <div class="gcp-dec-foot">
+      <button type="button" class="btn primary" id="gcp-dec-skip" onclick="confirmGcpDecision('skip')" data-i18n="gcp.dec.skip">Continue without insufficient GCPs (RTK only, recommended)</button>
+      <button type="button" class="btn" id="gcp-dec-include" onclick="confirmGcpDecision('include')" data-i18n="gcp.dec.include">Include GCPs anyway</button>
+      <button type="button" class="btn ghost" onclick="closeGcpDecision()" data-i18n="btn.cancel">Cancel</button>
     </div>
   </div>
 </div>
@@ -988,7 +1105,16 @@ select.in{cursor:pointer}
               <option value="shp" data-i18n="setup.export.fmt.shp">Vector: Shapefile</option>
               <option value="kml" data-i18n="setup.export.fmt.kml">Vector: KML (always in WGS84)</option>
             </select>
+            <label for="xm-vdatum" class="section-label" style="margin-top:14px;margin-bottom:6px" data-i18n="setup.export.vdatum">Vertical datum (DSM / point clouds)</label>
+            <select class="in" id="xm-vdatum" onchange="checkExportModal()">
+              <option value="ellipsoidal" selected data-i18n="setup.export.vdatum.source">Source (no geoid conversion)</option>
+              <option value="egm96" id="xm-vdatum-egm96" data-i18n="setup.export.vdatum.egm96">Orthometric EGM96 (subtract geoid N)</option>
+            </select>
           </div>
+        </div>
+        <div id="xm-gcp-vdatum-note" class="note info hidden" style="margin-top:12px" role="status" aria-live="polite">
+          <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-info"/></svg></span>
+          <div id="xm-gcp-vdatum-note-t"></div>
         </div>
         <div id="xm-note" class="note hidden" style="margin-top:12px" aria-live="polite">
           <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg></span>
@@ -1016,8 +1142,17 @@ select.in{cursor:pointer}
 // (subido o importado) de cada tipo, ver totalFor()/fileKind().
 let sensors = {rt:false, ms:false};
 let stored  = {rgb_thermal:null, multispectral:null};  // ya subido al server
+let gcpState = null;  // estado GCP devuelto por /status o /gcp
 
 const $ = id => document.getElementById(id);
+function esc(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
+}
 const views = ['v-landing','v-setup'];
 function show(v){
   views.forEach(x=>$(x).classList.toggle('hidden', x!==v));
@@ -1333,7 +1468,57 @@ const I18N = {
     'exp.situation.t': 'Situation summary',
     'exp.flightPath.t': 'Flight path',
     'exp.flightPath.d': 'route + captures',
+    'exp.gcps.t': 'Ground Control Points (GCP)',
+    'exp.gcps.d': 'ground_control_points',
+    'exp.confidence.t': 'Confidence mask',
+    'exp.confidence.d': 'confidence_mask.tif',
+    'exp.area.t': 'Affected area',
+    'exp.area.d': 'delineated polygon',
     'exp.pointclouds.t': 'Point clouds',
+    'setup.export.vdatum': 'Vertical datum (DSM / point clouds)',
+    'setup.export.vdatum.source': 'Source (no geoid conversion)',
+    'setup.export.vdatum.egm96': 'Orthometric EGM96 (subtract geoid N)',
+    'setup.export.vdatum.gcpBlocked': 'Geoid conversion disabled: DSM/point clouds are already anchored to GCP heights (declared datum: {datum}).',
+    'setup.gcp.label': 'Ground Control Points (GCP) — Optional',
+    'setup.gcp.formatHint': 'ODM format (UTF-8, max 5 MiB): line 1 = <code>CRS</code> (e.g. <code>EPSG:9377</code> or <code>WGS84 UTM 18N</code>), then <code>X Y Z px py image [id]</code> per observation.',
+    'setup.gcp.upload': 'Upload gcp_list.txt',
+    'setup.gcp.replace': 'Replace gcp_list.txt',
+    'setup.gcp.remove': 'Remove GCP',
+    'setup.gcp.uploading': 'Validating…',
+    'setup.gcp.needMissionName': 'Enter a mission name before uploading a GCP file.',
+    'setup.gcp.uploadError': 'Invalid GCP file.',
+    'setup.gcp.datum.legend': 'Vertical datum of GCP heights (Z)',
+    'setup.gcp.datum.unspecified.t': 'Unspecified (keep GCP datum)',
+    'setup.gcp.datum.unspecified.d': 'Preserves GCP heights as provided and blocks double geoid conversion on export.',
+    'setup.gcp.datum.orthometric.t': 'Orthometric (MSL / geoid)',
+    'setup.gcp.datum.orthometric.d': 'Heights are already above mean sea level (e.g. GEOCOL/EGM96). Geoid conversion stays blocked on export.',
+    'setup.gcp.datum.ellipsoidal.t': 'Ellipsoidal (WGS84)',
+    'setup.gcp.datum.ellipsoidal.d': 'Heights are ellipsoidal above WGS84; geoid conversion remains available on export.',
+    'setup.gcp.warn25d.t': 'GCP file attached (3D mode only)',
+    'setup.gcp.warn25d.d': 'Ground Control Points only apply to 3D ODM reconstruction. Switch back to 3D mode or remove the attached GCP file to run 2.5D.',
+    'setup.gcp.warn25d.switch3d': 'Switch to 3D',
+    'setup.gcp.summaryLine': '{pts} GCPs · {obs} obs · {crs}',
+    'setup.gcp.pendingUpload': 'Local photos are not uploaded yet; per-sensor matching will run when processing starts.',
+    'setup.gcp.noSensorMatch': 'No images matched in active sensors yet.',
+    'setup.gcp.sensor.rgb': 'RGB',
+    'setup.gcp.sensor.thermal': 'Thermal',
+    'setup.gcp.sensor.multispectral': 'Multispectral',
+    'setup.gcp.sensor.dband': 'D-band',
+    'setup.gcp.status.ok': 'OK ({n} tri.)',
+    'setup.gcp.status.insufficient': 'Insufficient ({n} tri.)',
+    'setup.gcp.status.error': 'Error',
+    'setup.gcp.status.none': '0 matches',
+    'rail.gcp': 'Control points (GCP)',
+    'rail.gcpSummary': '{n} GCPs · {crs}',
+    'gcp.dec.title': 'Insufficient GCP geometry',
+    'gcp.dec.intro': 'The attached GCP file does not meet minimum 3D geometry for all active sensors:',
+    'gcp.dec.noMatches': 'No active mission images match the filenames in gcp_list.txt.',
+    'gcp.dec.nonIncludibleNote': 'Note: {sensors} has 0 usable observations in the primary band and will always run with RTK only.',
+    'gcp.dec.risk': 'Accuracy risk: forcing insufficient or collinear GCPs together with RTK (--force-gps) in OpenSfM can degrade alignment by ~6 m XY and ~25 m Z.',
+    'gcp.dec.skip': 'Continue without insufficient GCPs (RTK only, recommended)',
+    'gcp.dec.include': 'Include GCPs anyway',
+    'badge.gcpRmseFit': 'GCP RMSE {cm} cm (fit)',
+    'badge.gcpApplied': 'GCP applied',
     'time.justNow': 'just now',
     'time.minAgo': '{n} min ago',
     'time.hAgo': '{n} h ago',
@@ -1553,7 +1738,57 @@ const I18N = {
     'exp.situation.t': 'Resumen de situación',
     'exp.flightPath.t': 'Ruta de vuelo',
     'exp.flightPath.d': 'recorrido + capturas',
+    'exp.gcps.t': 'Puntos de control (GCP)',
+    'exp.gcps.d': 'ground_control_points',
+    'exp.confidence.t': 'Máscara de confianza',
+    'exp.confidence.d': 'confidence_mask.tif',
+    'exp.area.t': 'Área afectada',
+    'exp.area.d': 'polígono delimitado',
     'exp.pointclouds.t': 'Nubes de puntos',
+    'setup.export.vdatum': 'Datum vertical (DSM / nubes de puntos)',
+    'setup.export.vdatum.source': 'Origen (sin conversión geoidal)',
+    'setup.export.vdatum.egm96': 'Ortométrico EGM96 (restar geoide N)',
+    'setup.export.vdatum.gcpBlocked': 'Conversión geoidal deshabilitada: el DSM y las nubes ya están amarrados a cotas GCP (datum declarado: {datum}).',
+    'setup.gcp.label': 'Puntos de control terrestre (GCP) — Opcional',
+    'setup.gcp.formatHint': 'Formato ODM (UTF-8, máx. 5 MiB): línea 1 = <code>CRS</code> (p. ej. <code>EPSG:9377</code> o <code>WGS84 UTM 18N</code>), luego <code>X Y Z px py imagen [id]</code> por observación.',
+    'setup.gcp.upload': 'Subir gcp_list.txt',
+    'setup.gcp.replace': 'Reemplazar gcp_list.txt',
+    'setup.gcp.remove': 'Quitar GCP',
+    'setup.gcp.uploading': 'Validando…',
+    'setup.gcp.needMissionName': 'Pon un nombre de misión antes de subir un archivo GCP.',
+    'setup.gcp.uploadError': 'Archivo GCP inválido.',
+    'setup.gcp.datum.legend': 'Datum vertical de las cotas GCP (Z)',
+    'setup.gcp.datum.unspecified.t': 'Sin especificar (conservar datum GCP)',
+    'setup.gcp.datum.unspecified.d': 'Conserva las alturas GCP tal cual y bloquea la doble conversión geoidal al exportar.',
+    'setup.gcp.datum.orthometric.t': 'Ortométrico (NMM / geoide)',
+    'setup.gcp.datum.orthometric.d': 'Las cotas ya están referidas al nivel medio del mar (p. ej. GEOCOL/EGM96). La conversión geoidal queda bloqueada al exportar.',
+    'setup.gcp.datum.ellipsoidal.t': 'Elipsoidal (WGS84)',
+    'setup.gcp.datum.ellipsoidal.d': 'Las cotas son elipsoidales sobre WGS84; la conversión geoidal sigue disponible al exportar.',
+    'setup.gcp.warn25d.t': 'Archivo GCP adjunto (solo modo 3D)',
+    'setup.gcp.warn25d.d': 'Los puntos de control terrestre solo aplican a la reconstrucción 3D ODM. Cambia a modo 3D o quita el archivo GCP para procesar en 2.5D.',
+    'setup.gcp.warn25d.switch3d': 'Cambiar a 3D',
+    'setup.gcp.summaryLine': '{pts} GCPs · {obs} obs · {crs}',
+    'setup.gcp.pendingUpload': 'Hay fotos locales aún sin subir; el emparejamiento por sensor se verificará al iniciar.',
+    'setup.gcp.noSensorMatch': 'Ninguna imagen coincide aún con los sensores activos.',
+    'setup.gcp.sensor.rgb': 'RGB',
+    'setup.gcp.sensor.thermal': 'Térmico',
+    'setup.gcp.sensor.multispectral': 'Multiespectral',
+    'setup.gcp.sensor.dband': 'Banda D',
+    'setup.gcp.status.ok': 'OK ({n} tri.)',
+    'setup.gcp.status.insufficient': 'Insuficiente ({n} tri.)',
+    'setup.gcp.status.error': 'Error',
+    'setup.gcp.status.none': '0 coincidencias',
+    'rail.gcp': 'Puntos de control (GCP)',
+    'rail.gcpSummary': '{n} GCPs · {crs}',
+    'gcp.dec.title': 'Geometría GCP insuficiente',
+    'gcp.dec.intro': 'El archivo GCP adjunto no cumple la geometría 3D mínima en todos los sensores activos:',
+    'gcp.dec.noMatches': 'Ninguna imagen activa de la misión coincide con los nombres en gcp_list.txt.',
+    'gcp.dec.nonIncludibleNote': 'Nota: {sensors} tiene 0 observaciones utilizables en la banda primaria y correrá siempre solo con RTK.',
+    'gcp.dec.risk': 'Riesgo de precisión: forzar GCP insuficientes o colineales junto con RTK (--force-gps) en OpenSfM puede degradar el ajuste hasta ~6 m XY y ~25 m Z.',
+    'gcp.dec.skip': 'Continuar sin GCP insuficientes (solo RTK, recomendado)',
+    'gcp.dec.include': 'Incluir GCP de todas formas',
+    'badge.gcpRmseFit': 'GCP RMSE {cm} cm (ajuste)',
+    'badge.gcpApplied': 'GCP aplicado',
     'time.justNow': 'recién',
     'time.minAgo': 'hace {n} min',
     'time.hAgo': 'hace {n} h',
@@ -1589,7 +1824,13 @@ function toggleLang(){
   // armado por el servidor en el idioma que se le pidió (scripts/hardware.py
   // ::estimate_message) — sin repintarlo acá se queda en el idioma viejo
   // hasta el próximo cambio del formulario.
-  if(currentView === 'v-setup') refreshQualityEstimate();
+  if(currentView === 'v-setup'){
+    refreshQualityEstimate();
+    renderGcpPanel();
+    renderRail();
+  }else if(currentView === 'v-landing'){
+    loadMissions();
+  }
 }
 (function initLang(){
   let l = null;
@@ -1811,11 +2052,17 @@ async function loadMissions(){
         ? `<button class="btn sm" onclick="openExportModal('${m.name}')">${t('btn.export')}</button>` : '';
       const thZipBtn = (!running && m.has_thermal_converted)
         ? `<a class="btn sm ghost" href="/api/missions/${encodeURIComponent(m.name)}/thermal-tiffs-zip" title="${t('missions.downloadThermalZip')}" download style="display:inline-flex;align-items:center;gap:5px;text-decoration:none"><svg class="ic" style="width:13px;height:13px" aria-hidden="true"><use href="#i-download"/></svg> ${t('missions.thermalZipShort')}</a>` : '';
+      const gcpBadge = m.has_gcp
+        ? `<span class="badge gcp">${(typeof m.gcp_rmse_xyz_m === 'number' && Number.isFinite(m.gcp_rmse_xyz_m))
+            ? esc(t('badge.gcpRmseFit', {cm: (m.gcp_rmse_xyz_m * 100).toFixed(1)}))
+            : esc(t('badge.gcpApplied'))}</span>`
+        : '';
       return `<article class="mission">
-        <div class="mission-top"><div class="nm">${m.name}
+        <div class="mission-top"><div class="nm">${esc(m.name)}
           ${running?`<span class="badge run">${t('badge.running')}</span>`:''}
           ${failed ?`<span class="badge fail">${t('badge.failed')}</span>`:''}
-          ${(!running && !failed && m.has_tiles)?`<span class="badge ok">${t('badge.ready')}</span>`:''}</div>
+          ${(!running && !failed && m.has_tiles)?`<span class="badge ok">${t('badge.ready')}</span>`:''}
+          ${gcpBadge}</div>
           ${delBtn}</div>
         ${fecha?`<div class="date"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>${fecha}</div>`:''}
         <div class="tg"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg>${tags}</div>
@@ -1843,7 +2090,9 @@ function closeConfirm(){
 // carpetas — mismo comportamiento que daba el confirm() nativo de gratis.
 document.addEventListener('keydown', e=>{
   if(e.key !== 'Escape') return;
-  if($('confirm-overlay').classList.contains('open')) closeConfirm();
+  if($('gcp-decision-overlay') && $('gcp-decision-overlay').classList.contains('open')) closeGcpDecision();
+  else if($('confirm-overlay').classList.contains('open')) closeConfirm();
+  else if($('export-overlay') && $('export-overlay').classList.contains('open')) closeExportModal();
   else if($('picker-overlay').classList.contains('open')) closeFolderPicker();
 });
 async function confirmDelete(){
@@ -1874,6 +2123,8 @@ async function openSetup(name){
   const _inFiles = $('in-add-files'); if(_inFiles) _inFiles.value = '';
   addedFiles = []; $('in-dband').checked = false;
   stored = {rgb_thermal:null, multispectral:null};
+  gcpState = null;
+  clearGcpError();
   setupStep = 1;
   showStep(1);
 
@@ -1902,19 +2153,286 @@ $('mname').addEventListener('input', ()=>{
 });
 
 async function loadStatus(name){
-  if(!name){ stored={rgb_thermal:null,multispectral:null}; return; }
+  if(!name){ stored={rgb_thermal:null,multispectral:null}; gcpState=null; return; }
   try{
     const s = await (await fetch(`/api/missions/${encodeURIComponent(name)}/status`)).json();
     stored = s.uploads;
     impEnabled = !!s.import_enabled;
     impHostRoot = s.import_host_root || '';
     imported = s.imported || {rgb_thermal:[], multispectral:[]};
-
+    gcpState = s.gcp || null;
   }catch(e){
     stored={rgb_thermal:null,multispectral:null};
     impEnabled = false; impHostRoot = '';
     imported = {rgb_thermal:[], multispectral:[]};
+    gcpState = null;
   }
+}
+
+// ── Puntos de control terrestre (GCP) ────────────────────────────────
+function selectedGcpDatum(){
+  const checked = document.querySelector('input[name=gcp_vertical_datum]:checked');
+  return checked ? checked.value : 'unspecified';
+}
+
+function setGcpError(msg){
+  const input = $('gcp-file');
+  const box = $('gcp-err'), boxT = $('gcp-err-t');
+  if(!box || !boxT) return;
+  boxT.textContent = msg;
+  box.classList.remove('hidden');
+  if(input){
+    input.setAttribute('aria-invalid', 'true');
+    input.setAttribute('aria-describedby', 'gcp-format-hint gcp-err');
+  }
+}
+
+function clearGcpError(){
+  const input = $('gcp-file');
+  const box = $('gcp-err'), boxT = $('gcp-err-t');
+  if(box) box.classList.add('hidden');
+  if(boxT) boxT.textContent = '';
+  if(input){
+    input.setAttribute('aria-invalid', 'false');
+    input.setAttribute('aria-describedby', 'gcp-format-hint');
+  }
+}
+
+function switchTo3dMode(){
+  const in3d = document.querySelector('input[name=proc_mode][value="3d"]');
+  if(in3d){
+    in3d.checked = true;
+    onModeChange();
+    refreshUI();
+  }
+}
+
+function renderGcpPanel(){
+  const attached = !!(gcpState && gcpState.attached);
+  const btnTxt = $('gcp-file-btn-txt');
+  if(btnTxt) btnTxt.textContent = t(attached ? 'setup.gcp.replace' : 'setup.gcp.upload');
+  const rmBtn = $('gcp-remove-btn');
+  if(rmBtn) rmBtn.classList.toggle('hidden', !attached);
+  const fs = $('gcp-datum-fs');
+  if(fs) fs.classList.toggle('hidden', !attached);
+
+  const vdatum = (gcpState && gcpState.vertical_datum) || 'unspecified';
+  document.querySelectorAll('input[name=gcp_vertical_datum]').forEach(radio=>{
+    radio.checked = (radio.value === vdatum);
+    const opt = radio.closest('.opt');
+    if(opt) opt.classList.toggle('on', radio.checked);
+  });
+
+  const statusEl = $('gcp-status');
+  if(!statusEl) return;
+  if(!attached){
+    statusEl.classList.add('hidden');
+    statusEl.innerHTML = '';
+    return;
+  }
+
+  const val = gcpState.validation;
+  const crsRaw = (val && val.crs && val.crs.raw) ? val.crs.raw : '—';
+  const uniquePts = val ? (val.unique_points || 0) : 0;
+  const obsCount = val ? (val.observations || 0) : 0;
+  const fname = gcpState.filename || 'gcp_list.txt';
+
+  const sensorOrder = ['rgb', 'thermal', 'multispectral', 'dband'];
+  const sensorMap = (val && val.sensors) ? val.sensors : {};
+  const badges = [];
+  for(const s of sensorOrder){
+    const ev = sensorMap[s];
+    if(!ev) continue;
+    const sLabel = t('setup.gcp.sensor.' + s);
+    let cls = 'muted';
+    let stTxt = t('setup.gcp.status.none');
+    if(ev.status === 'ok'){
+      cls = 'ok';
+      stTxt = t('setup.gcp.status.ok', {n: ev.triangulable_points || 0});
+    }else if(ev.status === 'insufficient'){
+      cls = 'warn';
+      stTxt = t('setup.gcp.status.insufficient', {n: ev.triangulable_points || 0});
+    }else if(ev.status === 'error'){
+      cls = 'err';
+      stTxt = t('setup.gcp.status.error');
+    }
+    badges.push(`<span class="gcp-badge ${cls}">${esc(sLabel)}: ${esc(stTxt)}</span>`);
+  }
+
+  const hasLocalUnsaved = addedFiles.length > 0;
+  let extraNote = '';
+  if(!badges.length){
+    extraNote = `<div class="hint" style="margin-top:8px">${esc(t(hasLocalUnsaved ? 'setup.gcp.pendingUpload' : 'setup.gcp.noSensorMatch'))}</div>`;
+  }
+
+  const errors = (val && Array.isArray(val.errors)) ? val.errors : [];
+  const warnings = (val && Array.isArray(val.warnings)) ? val.warnings : [];
+  const insReasons = [];
+  for(const s of sensorOrder){
+    const ev = sensorMap[s];
+    if(ev && Array.isArray(ev.insufficient_reasons)){
+      for(const r of ev.insufficient_reasons) insReasons.push(r);
+    }
+  }
+  const allWarns = [...warnings, ...insReasons];
+
+  let errHtml = '';
+  if(errors.length){
+    errHtml = `<div class="note err" style="margin-top:10px"><span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg></span><div><ul class="gcp-list">${errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div></div>`;
+  }
+  let warnHtml = '';
+  if(allWarns.length){
+    warnHtml = `<div class="note warn" style="margin-top:10px"><span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg></span><div><ul class="gcp-list">${allWarns.map(w=>`<li>${esc(w)}</li>`).join('')}</ul></div></div>`;
+  }
+
+  statusEl.innerHTML = `<div class="gcp-card">
+    <div class="gcp-card-head">
+      <span class="gcp-card-title">${esc(fname)}</span>
+      <span class="gcp-card-meta">${esc(t('setup.gcp.summaryLine', {pts: uniquePts, obs: obsCount, crs: crsRaw}))}</span>
+    </div>
+    ${badges.length ? `<div class="gcp-badges">${badges.join('')}</div>` : ''}
+    ${extraNote}
+    ${errHtml}
+    ${warnHtml}
+  </div>`;
+  statusEl.classList.remove('hidden');
+
+  const input = $('gcp-file');
+  if(input && errors.length){
+    input.setAttribute('aria-invalid', 'true');
+  }else if(input && $('gcp-err') && $('gcp-err').classList.contains('hidden')){
+    input.setAttribute('aria-invalid', 'false');
+  }
+}
+
+async function uploadGcpFile(input){
+  clearGcpError();
+  const file = input && input.files && input.files[0];
+  if(!file) return;
+  const mission = $('mname').value.trim();
+  if(!mission){
+    input.value = '';
+    setGcpError(t('setup.gcp.needMissionName'));
+    return;
+  }
+  const btnTxt = $('gcp-file-btn-txt');
+  const prevTxt = btnTxt ? btnTxt.textContent : '';
+  if(btnTxt) btnTxt.textContent = t('setup.gcp.uploading');
+  try{
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    fd.append('vertical_datum', selectedGcpDatum());
+    const r = await fetch(`/api/missions/${encodeURIComponent(mission)}/gcp`, {method:'POST', body:fd});
+    let d = null;
+    try{ d = await r.json(); }catch(_){}
+    if(!r.ok){
+      const msg = (d && Array.isArray(d.errors) && d.errors.length)
+        ? d.errors.join(' · ')
+        : ((d && d.detail) ? d.detail : t('setup.gcp.uploadError'));
+      setGcpError(msg);
+      if(btnTxt) btnTxt.textContent = prevTxt;
+      return;
+    }
+    gcpState = d.gcp || null;
+    renderGcpPanel();
+    refreshUI();
+  }catch(e){
+    setGcpError(e.message || t('setup.gcp.uploadError'));
+    if(btnTxt) btnTxt.textContent = prevTxt;
+  }finally{
+    input.value = '';
+  }
+}
+
+async function onGcpDatumChange(val){
+  document.querySelectorAll('input[name=gcp_vertical_datum]').forEach(radio=>{
+    const opt = radio.closest('.opt');
+    if(opt) opt.classList.toggle('on', radio.checked);
+  });
+  if(gcpState) gcpState.vertical_datum = val;
+  const mission = $('mname').value.trim();
+  if(!mission || !gcpState || !gcpState.attached) return;
+  try{
+    const fd = new FormData();
+    fd.append('vertical_datum', val);
+    const r = await fetch(`/api/missions/${encodeURIComponent(mission)}/gcp-datum`, {method:'POST', body:fd});
+    if(!r.ok){
+      let d = null; try{ d = await r.json(); }catch(_){}
+      setGcpError((d && d.detail) ? d.detail : t('setup.gcp.uploadError'));
+    }else{
+      clearGcpError();
+    }
+  }catch(e){
+    setGcpError(e.message || t('setup.gcp.uploadError'));
+  }
+}
+
+async function removeGcpFile(){
+  clearGcpError();
+  const mission = $('mname').value.trim();
+  if(!mission) return;
+  try{
+    const r = await fetch(`/api/missions/${encodeURIComponent(mission)}/gcp`, {method:'DELETE'});
+    if(!r.ok){
+      let d = null; try{ d = await r.json(); }catch(_){}
+      setGcpError((d && d.detail) ? d.detail : t('error.deleteGeneric'));
+      return;
+    }
+    gcpState = {attached:false, filename:null, vertical_datum:'unspecified', validation:null, summary:null, blocks_geoid:false, blocks_geoid_reason:''};
+    renderGcpPanel();
+    refreshUI();
+  }catch(e){
+    setGcpError(e.message || t('error.deleteGeneric'));
+  }
+}
+
+let pendingGcpDecision = null;
+function openGcpDecisionModal(payload){
+  pendingGcpDecision = payload;
+  const body = $('gcp-dec-body');
+  const val = payload && payload.gcp_validation ? payload.gcp_validation : {};
+  const reasons = [];
+  if(val.sensors){
+    for(const s of ['rgb','thermal','multispectral','dband']){
+      const ev = val.sensors[s];
+      if(ev && ev.status === 'insufficient'){
+        const sLbl = t('setup.gcp.sensor.' + s);
+        const rList = (ev.insufficient_reasons || []).filter(r=>!/~6\s*m/.test(r));
+        if(rList.length) reasons.push(`<li><b>${esc(sLbl)}:</b> ${esc(rList.join(' '))}</li>`);
+        else reasons.push(`<li><b>${esc(sLbl)}:</b> ${esc(t('setup.gcp.status.insufficient', {n: ev.triangulable_points || 0}))}</li>`);
+      }
+    }
+  }
+  const canInclude = !!(payload && payload.can_force_include);
+  const nonInc = (val.non_includible_insufficient_sensors || (payload && payload.non_includible_insufficient_sensors) || []);
+  const detailBlock = reasons.length
+    ? `<p>${esc(t('gcp.dec.intro'))}</p><ul class="gcp-list">${reasons.join('')}</ul>`
+    : `<p>${esc(val.total_matched_entries === 0 ? t('gcp.dec.noMatches') : (payload.detail || t('gcp.dec.intro')))}</p>`;
+  const nonIncBlock = nonInc.length
+    ? `<div class="note info" style="margin-top:10px"><span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-info"/></svg></span><div>${esc(t('gcp.dec.nonIncludibleNote', {sensors: nonInc.map(s=>t('setup.gcp.sensor.' + s)).join(', ')}))}</div></div>`
+    : '';
+  const riskBlock = canInclude
+    ? `<div class="note warn" style="margin-top:12px"><span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg></span><div>${esc(t('gcp.dec.risk'))}</div></div>`
+    : '';
+  body.innerHTML = `${detailBlock}${nonIncBlock}${riskBlock}`;
+  const incBtn = $('gcp-dec-include');
+  if(incBtn){
+    incBtn.disabled = !canInclude;
+    incBtn.classList.toggle('hidden', !canInclude);
+  }
+  $('gcp-decision-overlay').classList.add('open');
+  setTimeout(()=>{ const b = $('gcp-dec-skip'); if(b) b.focus(); }, 30);
+}
+
+function closeGcpDecision(){
+  const ov = $('gcp-decision-overlay');
+  if(ov) ov.classList.remove('open');
+  pendingGcpDecision = null;
+}
+
+function confirmGcpDecision(choice){
+  closeGcpDecision();
+  uploadAndStart(choice, true);
 }
 
 function onModeChange(){
@@ -1925,6 +2443,8 @@ function onModeChange(){
   const b25 = $('blk-25d-opts'), b3d = $('blk-3d-opts');
   if(b25) b25.classList.toggle('hidden', mode !== '2.5d');
   if(b3d) b3d.classList.toggle('hidden', mode !== '3d');
+  const warnGcp = $('warn-25d-gcp');
+  if(warnGcp) warnGcp.classList.toggle('hidden', !(mode === '2.5d' && gcpState && gcpState.attached));
   refreshQualityEstimate();
   renderRail();
 }
@@ -1983,7 +2503,10 @@ function refreshUI(){
 
   const warnMS = $('warn-25d-ms');
   if(warnMS) warnMS.classList.toggle('hidden', !(mode === '2.5d' && sensors.ms));
+  const warnGcp = $('warn-25d-gcp');
+  if(warnGcp) warnGcp.classList.toggle('hidden', !(mode === '2.5d' && gcpState && gcpState.attached));
 
+  renderGcpPanel();
   $('btn-start').disabled = !sensors.rt && !sensors.ms;
   refreshQualityEstimate();
   renderRail();
@@ -2006,6 +2529,20 @@ function renderRail(){
   if(!items.length) items.push(t('rail.item.none'));
   $('rail-products').innerHTML = items.map(i=>
     `<li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg>${i}</li>`).join('');
+
+  const railGcp = $('rail-gcp-block'), railGcpTxt = $('rail-gcp-txt');
+  if(railGcp && railGcpTxt){
+    if(gcpState && gcpState.attached){
+      const val = gcpState.validation;
+      const nPts = val ? (val.unique_points || 0) : 0;
+      const crsRaw = (val && val.crs && val.crs.raw) ? val.crs.raw : '—';
+      railGcpTxt.textContent = t('rail.gcpSummary', {n: nPts, crs: crsRaw});
+      railGcp.classList.remove('hidden');
+    }else{
+      railGcp.classList.add('hidden');
+      railGcpTxt.textContent = '';
+    }
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -2206,8 +2743,11 @@ const EXPORT_LABELS = {
   multispectral: {t:()=>t('exp.ms.t'),         d:()=>t('exp.ms.d')},
   indices:       {t:()=>t('exp.indices.t'),    d:()=>t('exp.indices.d')},
   classes:       {t:()=>t('exp.classes.t'),    d:()=>t('exp.classes.d')},
+  confidence:    {t:()=>t('exp.confidence.t'), d:()=>t('exp.confidence.d')},
+  area:          {t:()=>t('exp.area.t'),       d:()=>t('exp.area.d')},
   situation:     {t:()=>t('exp.situation.t'),  d:()=>'situation.json'},
   flight_path:   {t:()=>t('exp.flightPath.t'), d:()=>t('exp.flightPath.d')},
+  gcps:          {t:()=>t('exp.gcps.t'),       d:()=>t('exp.gcps.d')},
   pointclouds:   {t:()=>t('exp.pointclouds.t'),d:()=>'COPC (.copc.laz)'},
 };
 // Marcados por defecto solo los productos de decisión directa (ortomosaicos,
@@ -2226,15 +2766,52 @@ const EPSG_HINT_KEYS = {
 let xmMission = '';
 let xmAvailable = [];
 let xmChecked = new Set();
+let xmGcpBlockedProducts = new Set();
+let xmGcpBlockedReasons = {};
+let xmGcpBlocksGeoidReason = '';
+let xmGcpVerticalDatum = '';
+
+function updateExportModalGeoidGuard(){
+  const egmOpt = $('xm-vdatum-egm96');
+  const vdSel = $('xm-vdatum');
+  const gcpNote = $('xm-gcp-vdatum-note');
+  const gcpNoteT = $('xm-gcp-vdatum-note-t');
+  const availVert = ['dsm', 'pointclouds'].filter(k => xmAvailable.includes(k));
+  const checkedVert = availVert.filter(k => xmChecked.has(k));
+  const activeBlocked = checkedVert.length > 0
+    ? checkedVert.filter(k => xmGcpBlockedProducts.has(k))
+    : (availVert.length > 0 && availVert.every(k => xmGcpBlockedProducts.has(k)) ? availVert : []);
+  const blocksGeoid = activeBlocked.length > 0;
+  if(egmOpt) egmOpt.disabled = blocksGeoid;
+  if(blocksGeoid && vdSel && vdSel.value === 'egm96') vdSel.value = 'ellipsoidal';
+  if(gcpNote){
+    gcpNote.classList.toggle('hidden', !blocksGeoid);
+    if(blocksGeoid && gcpNoteT){
+      const perProdReasons = activeBlocked.map(k => xmGcpBlockedReasons[k]).filter(Boolean);
+      gcpNoteT.textContent = (perProdReasons.length ? perProdReasons.join(' ') : xmGcpBlocksGeoidReason)
+        || t('setup.export.vdatum.gcpBlocked', {datum: xmGcpVerticalDatum || 'unspecified'});
+    }
+  }
+}
 
 async function openExportModal(missionName){
   xmMission = missionName;
   xmChecked = new Set();
+  xmGcpBlockedProducts = new Set();
+  xmGcpBlockedReasons = {};
+  xmGcpBlocksGeoidReason = '';
+  xmGcpVerticalDatum = '';
   $('xm-title').textContent = t('export.modal.title') + ' — ' + missionName;
   $('xm-done').classList.add('hidden');
   $('xm-done').innerHTML = '';
   $('xm-note').classList.add('hidden');
   $('xm-dir').value = '';
+  const gcpNote = $('xm-gcp-vdatum-note');
+  if(gcpNote) gcpNote.classList.add('hidden');
+  const egmOpt = $('xm-vdatum-egm96');
+  if(egmOpt) egmOpt.disabled = false;
+  const vdSel = $('xm-vdatum');
+  if(vdSel) vdSel.value = 'ellipsoidal';
   setExportModalStatus('');
   $('export-overlay').classList.add('open');
   try{
@@ -2245,6 +2822,14 @@ async function openExportModal(missionName){
     if(r.export_enabled){
       $('xm-dir').value = r.default_export_dir || '';
       xmChecked = new Set(xmAvailable.filter(k=>!EXPORT_DEFAULT_OFF.has(k)));
+      const blockedList = Array.isArray(r.gcp_blocked_products)
+        ? r.gcp_blocked_products
+        : (r.gcp_blocks_geoid ? ['dsm', 'pointclouds'] : []);
+      xmGcpBlockedProducts = new Set(blockedList);
+      xmGcpBlockedReasons = (r.gcp_blocked_reasons && typeof r.gcp_blocked_reasons === 'object') ? r.gcp_blocked_reasons : {};
+      xmGcpBlocksGeoidReason = r.gcp_blocks_geoid_reason || '';
+      xmGcpVerticalDatum = r.gcp_vertical_datum || '';
+      updateExportModalGeoidGuard();
       renderExportModalProducts();
     }
   }catch(e){
@@ -2260,18 +2845,20 @@ function closeExportModal(){
 
 function renderExportModalProducts(){
   $('xm-products').innerHTML = xmAvailable.map(k=>{
-    const lbl = EXPORT_LABELS[k];
+    const lbl = EXPORT_LABELS[k] || {t:()=>k, d:()=>''};
     const on = xmChecked.has(k);
     return `<label class="chk ${on?'on':''}">
-      <input type="checkbox" ${on?'checked':''} onchange="toggleExportModalProduct('${k}',this.checked)">
-      <div><div class="ct">${lbl.t()}</div><div class="cd">${lbl.d()}</div></div>
+      <input type="checkbox" ${on?'checked':''} onchange="toggleExportModalProduct('${esc(k)}',this.checked)">
+      <div><div class="ct">${esc(lbl.t())}</div><div class="cd">${esc(lbl.d())}</div></div>
     </label>`;
   }).join('');
 }
 
 function toggleExportModalProduct(k, on){
   if(on) xmChecked.add(k); else xmChecked.delete(k);
+  updateExportModalGeoidGuard();
   renderExportModalProducts();
+  checkExportModal();
 }
 
 function xmSelectedEpsg(){
@@ -2301,17 +2888,20 @@ function checkExportModal(){
       const fd = new FormData();
       fd.append('export_dir', dir);
       fd.append('export_epsg', xmSelectedEpsg());
+      if(xmChecked.size) fd.append('export_products', Array.from(xmChecked).join(','));
+      const vdSel = $('xm-vdatum');
+      if(vdSel) fd.append('export_vertical_datum', vdSel.value);
       const r = await fetch(`/api/missions/${encodeURIComponent(xmMission)}/check-export`,
                             {method:'POST', body:fd});
       const d = await r.json();
       note.classList.remove('hidden','ok','err');
       if(d.ok){
         note.classList.add('ok');
-        noteT.innerHTML = t('export.writtenTo', {path: d.resolved}) +
-          (d.crs_name ? t('export.reprojectedTo', {crs: d.crs_name}) : t('export.noReproject'));
+        noteT.innerHTML = t('export.writtenTo', {path: esc(d.resolved)}) +
+          (d.crs_name ? t('export.reprojectedTo', {crs: esc(d.crs_name)}) : t('export.noReproject'));
       }else{
         note.classList.add('err');
-        noteT.innerHTML = d.errors.join(' ');
+        noteT.textContent = d.errors.join(' ');
       }
     }catch(e){ note.classList.add('hidden'); }
   }, 450);
@@ -2334,6 +2924,8 @@ async function submitExportModal(){
     fd.append('export_raster_format', $('xm-rfmt').value);
     fd.append('export_vector_format', $('xm-vfmt').value);
     fd.append('export_epsg', xmSelectedEpsg());
+    const vdSel = $('xm-vdatum');
+    if(vdSel) fd.append('export_vertical_datum', vdSel.value);
     const r = await fetch(`/api/missions/${encodeURIComponent(xmMission)}/export`,
                           {method:'POST', body:fd});
     const d = await r.json();
@@ -2341,7 +2933,7 @@ async function submitExportModal(){
     $('xm-form').classList.add('hidden');
     $('xm-done').classList.remove('hidden');
     $('xm-done').innerHTML = `<div class="note ok"><span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg></span>
-      <div>${t('export.modal.done', {dir: d.host_dir || dir})}</div></div>`;
+      <div>${esc(t('export.modal.done', {dir: d.host_dir || dir}))}</div></div>`;
     setExportModalStatus('');
   }catch(e){
     setExportModalStatus(e.message || t('export.modal.failed'));
@@ -2627,7 +3219,7 @@ function setupError(msg){
   $('setup-err').scrollIntoView({behavior:'smooth', block:'center'});
 }
 
-async function uploadAndStart(){
+async function uploadAndStart(gcpDecisionOverride = null, skipUpload = false){
   $('setup-err').classList.add('hidden');
   const mission = $('mname').value.trim();
   const mode = selectedMode();
@@ -2656,8 +3248,10 @@ async function uploadAndStart(){
 
   const btn = $('btn-start'); btn.disabled = true;
   try{
-    if(fRT.length) await uploadFiles(mission,'rgb_thermal',fRT,(d,n)=>setUpload(t('upload.rgbThermal'),d,n));
-    if(fMS.length) await uploadFiles(mission,'multispectral',fMS,(d,n)=>setUpload(t('upload.multispectral'),d,n));
+    if(!skipUpload){
+      if(fRT.length) await uploadFiles(mission,'rgb_thermal',fRT,(d,n)=>setUpload(t('upload.rgbThermal'),d,n));
+      if(fMS.length) await uploadFiles(mission,'multispectral',fMS,(d,n)=>setUpload(t('upload.multispectral'),d,n));
+    }
 
     $('uplabel').textContent = t('upload.starting'); $('uppct').textContent = '';
     const fd = new FormData();
@@ -2678,9 +3272,19 @@ async function uploadAndStart(){
     if(humVal) fd.append('thermal_humidity', humVal);
     if(distVal) fd.append('thermal_distance', distVal);
     if(reflVal) fd.append('thermal_reflection', reflVal);
+    if(gcpState && gcpState.attached){
+      fd.append('gcp_vertical_datum', selectedGcpDatum());
+    }
+    fd.append('gcp_on_insufficient', gcpDecisionOverride || 'ask');
     const r = await fetch(`/api/missions/${encodeURIComponent(mission)}/start`, {method:'POST', body:fd});
     if(!r.ok){
       let d; try{ d = JSON.parse(await r.text()); }catch(_){ d = null; }
+      if(r.status === 409 && d && d.needs_gcp_decision){
+        $('upbox').classList.add('hidden');
+        btn.disabled = false;
+        openGcpDecisionModal(d);
+        return;
+      }
       throw new Error(d && d.detail ? d.detail : t('error.couldNotStart'));
     }
     // Arrancó: en vez de mostrar una pantalla de progreso PROPIA acá, se
@@ -2691,7 +3295,7 @@ async function uploadAndStart(){
     // geovisor/app.js, connectLiveMission().
     location.href = `/view/${encodeURIComponent(mission)}`;
   }catch(e){
-    setupError(e.message);
+    setupError(esc(e.message));
     $('upbox').classList.add('hidden');
     btn.disabled = false;
   }

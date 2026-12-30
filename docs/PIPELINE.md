@@ -107,7 +107,7 @@ preparation (which for thermal can take 20-40 min). It gives the geovisor
 something real to show from the first minute, instead of an empty screen
 for the whole reconstruction.
 
-### 2. Image preparation (per sensor, independent)
+### 2. Image preparation & GCP staging (per sensor, independent)
 
 - **RGB** (`prepare-rgb` target in the `Makefile`): copies the images to
   `processing/rgb_odm/images/` and re-tags them with `exiftool`,
@@ -141,6 +141,32 @@ available RAM can afford. `entrypoint.sh` computes a single budget
 it between the streams that will actually run and parallelize internally
 (`PREP_SPLIT`). Thermal is left out of this split because `dji_irp`
 measures ~9 MB RSS per process, a completely different memory profile.
+
+**Ground Control Points (`GCP_FILE`, 3D ODM only)**:
+1. **Fail-fast & post-setup validation** (`scripts/gcp_utils.py`): before
+   `2.5d`, CUDA, or `setup-data*.sh`, `entrypoint.sh` clears stale
+   `outputs/gcp_summary.json` / `outputs/ground_control_points.geojson`,
+   rejects `MODE ∈ {2.5d, zenith, thermal-convert}` and `SKIP_ODM=1`, and
+   runs `validate-syntax` (ODM CRS header parity with `opendm/location.py` +
+   `opendm/gcp.py`, traditional GIS axis order `X=Easting/Lon, Y=Northing/Lat`
+   including `EPSG:9377`, `<= 5 MiB` UTF-8). Immediately after
+   `setup-data*.sh` and before launching background sensor subshells,
+   `validate-staged` checks per-sensor matches, `setup-data.sh` `__`
+   filename collisions, lazy image bounds, and 2D/3D geometry (`>= 3`
+   unique non-collinear GCPs with `l2/l1 >= 1e-4` and `>= 2` observations
+   each; warns below `5` GCPs or `< 3` obs/GCP), resolving
+   `GCP_ON_INSUFFICIENT=ask` to `skip` or `include` up front.
+2. **Subsample pinning**: when `SUB_SAMPLE > 1` (non-multispectral),
+   `scripts/subsample_photos.py --gcp` extracts stems via
+   `extract_gcp_stems()` and pins matching captures (`base_keys | pinned_keys`)
+   so GCP frames are preserved across stride subsampling.
+3. **Per-sensor filtering (`stage`)**: after each sensor's image prep,
+   `scripts/gcp_utils.py stage` writes filtered `<proj>/gcp_list.txt` and
+   `<proj>/.raptor_gcp_meta.json`: exact basenames for RGB/D-band,
+   `.jpg/.jpeg` → `.tif` remapping + whitespace normalization for `dji_dirp`
+   thermal, and primary-band-only filtering for multispectral (`RGB` →
+   `_MS_G.TIF` → `_MS_B.TIF` → first `_MS_<X>.TIF`). Sensors with `none` or
+   `insufficient` under `skip` run RTK/GPS-only without `gcp_list.txt`.
 
 ### 3. ODM reconstruction (memory-aware semaphore)
 
@@ -193,6 +219,20 @@ hardware" in the README for why each lever exists.
   `--fast-orthophoto` there's no dense stage to protect, so `run_odm()`
   detects this (it checks the arguments, not the sensor's name) and does
   **a single invocation** with light concurrency for the whole run.
+  - **GCP cache invalidation & two-phase `--skip-report` split**:
+    `run_odm()` tracks the SHA-1 of `<proj>/gcp_list.txt` in
+    `<proj>/.raptor_gcp_used` (and `_firma_proyecto_odm()`, also detecting
+    legacy `gcp_list_utm.txt`/`opensfm/gcp_list.txt`); any GCP change
+    triggers crash-safe `.raptor_purgado` cleanup before rebuilding. When
+    GCP is active, ODM receives `--gcp <proj>/gcp_list.txt --force-gps`
+    (never `--use-exif`, using OpenSfM `bundle_compensate_gps_bias: yes`
+    to absorb RTK/GCP datum shifts), and `run_odm()` forces a two-phase
+    split even under `--fast-orthophoto`: Phase 1 (`--end-with opensfm`)
+    strips `--skip-report` so OpenSfM emits
+    `opensfm/stats/{stats,ground_control_points}.json`, while Phase 2
+    (`--rerun-from openmvs`, or `--rerun-from odm_georeferencing` for
+    fast-ortho) retains `--skip-report` to skip heavy PDF generation while
+    `odm_georeferencing` consumes `ground_control_points.json`.
 
 - **ODM RGB**: SfM + [MVS except with `--fast-orthophoto`] + DSM +
   orthophoto.
@@ -265,7 +305,12 @@ sensors, the check doesn't block even if CUDA is missing.
   entered the SfM reconstruction (EACH project's `reconstruction.json`)
   and keep ODM's own alpha intersected with the convex hull of those
   footprints (`_footprint_hull_mask`): a single photo covering a point is
-  enough to keep it. Native thermal (`trim_thermal_native`) adds three
+  enough to keep it. **Cross-sensor DSM guard (`_resolve_dsm_for_sensor`)**:
+  when a non-RGB sensor's GCP anchor state (`<proj>/gcp_list.txt` present
+  vs absent) differs from `rgb_odm`, external `outputs/dsm.tif` is bypassed
+  to prevent mixing vertical datums (e.g., orthometric GCP vs ellipsoidal
+  RTK), falling back to the sensor's own `odm_dem/dsm.tif` or sparse
+  OpenSfM cloud. Native thermal (`trim_thermal_native`) adds three
   domain guards: (1) cluster-aware relative despike + `3×3` ring impulse
   detector that removes cold anomalies (`med_9x9 - T > 10 °C`), isolated
   1–2 px warm spikes (`< 3` px in `3×3` with `T - med_9x9 > 5 °C` and
@@ -349,8 +394,11 @@ other**: each one only reads already-trimmed orthomosaics/indices:
 - **COPC** (`export_copc.py`, no arguments): converts the 4 georeferenced
   dense point clouds (`odm_georeferencing/odm_georeferenced_model.laz`
   from each project) to Cloud Optimized Point Cloud via `pdal`, skipping
-  whichever are already up to date (`_al_dia()`, compares mtime against
-  the source).
+  whichever are already up to date (`_al_dia()`, which checks mtime
+  against the source **and** validates that the matching
+  `outputs/point_cloud_<sensor>.copc.laz.vertical.json` sidecar is
+  present, valid, and matches the project's committed
+  `.raptor_gcp_used.json` provenance).
 
 ### 8. Delivery to the user (optional)
 
@@ -359,7 +407,20 @@ other**: each one only reads already-trimmed orthomosaics/indices:
   and EPSG. Without `EXPORT_DIR` it's a no-op. Class rasters are
   resampled with nearest neighbor (same criterion as `generate_tiles.py`);
   continuous ones with cubic. It writes an `export_manifest.json` with the
-  delivery's details.
+  delivery's details. **GCP vertical datum export guard**: post-ODM
+  `gcp_utils.py collect-summary` writes internal fit residuals (`outputs/gcp_summary.json`,
+  `outputs/ground_control_points.geojson`, also surfaced in
+  `reporte_emergencia.html` and `run_summary.json`). For every vertical
+  product (`outputs/dsm.tif` and all 4 `outputs/point_cloud_<sensor>.copc.laz`,
+  including thermal and D-band), `export_products.py` (`inspect_vertical_products`)
+  reads per-product sidecars (`outputs/*.vertical.json`, derived from
+  committed `processing/<proj>/.raptor_gcp_used.json`) and blocks
+  `EXPORT_VERTICAL_DATUM=egm96` / `geoid:*` whenever any selected vertical
+  product is GCP-anchored with `vertical_datum != "ellipsoidal"` or has
+  unknown/corrupt provenance (fail-closed) to avoid double-subtracting
+  geoid undulation, labeling each artifact in the manifest `gcp_orthometric`,
+  `gcp_ellipsoidal`, `gcp_source`, or `gcp_unknown` (and `mixed` at the
+  manifest root when selected products span multiple datums).
 
   Reprojection happens in **two steps** (warp to a temporary GTiff, then
   `Translate` to the final format) because `gdal.Warp` can't write
