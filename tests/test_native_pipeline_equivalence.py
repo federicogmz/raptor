@@ -349,7 +349,7 @@ class TestDefaultsB1SplitGuardAndForensics:
         # En escena grande (>1000 fotos), max_paralelo=1 fuerza slots=1 incluso con 128 GB
         assert hw.odm_slots([12.3, 0.33], max_paralelo=1)["slots"] == 1
 
-    def test_split_guard_windows_and_gcp_auto_disable(self, tmp_path):
+    def test_split_guard_windows_and_gcp_auto_disable(self, tmp_path, monkeypatch):
         mdir = tmp_path / "m_split"
         pl.ensure_mission_dirs(mdir)
         pdir = mdir / "processing" / "rgb_odm"
@@ -370,6 +370,7 @@ class TestDefaultsB1SplitGuardAndForensics:
                 force_windows_guard=True,
             )
 
+        monkeypatch.setattr(pl.pu, "is_windows", lambda: False)
         # Con GCP y sin RAPTOR_ODM_SPLIT_ALLOW_GCP=1 -> auto-desactivado
         (pdir / "gcp_list.txt").write_text("EPSG:4326\n-75.5 6.2 1500 10 10 DJI_0000_V.JPG\n", encoding="utf-8")
         seen_no_allow = []

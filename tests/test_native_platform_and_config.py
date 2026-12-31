@@ -121,7 +121,7 @@ class TestPlatformUtils:
 
         found, env = pu.resolve_dji_irp(app_dir, custom_sdk_dir=sdk_lin)
         assert found == bin_lin
-        assert str(lib_lin) in env["LD_LIBRARY_PATH"].split(":")
+        assert env["LD_LIBRARY_PATH"].startswith(str(lib_lin))
 
         # Ignora ruta UNC en custom_sdk_dir
         found_unc, _ = pu.resolve_dji_irp(app_dir, custom_sdk_dir=r"\\server\share\sdk")
