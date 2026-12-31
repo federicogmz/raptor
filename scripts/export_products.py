@@ -28,9 +28,13 @@ import sys
 import tempfile
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_DIR = os.path.dirname(_SCRIPT_DIR)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
 
+from core.platform_utils import find_egm96_grid, resolve_pdal_bin, safe_chmod  # noqa: E402
 from gcp_utils import (  # noqa: E402
     format_blocked_vertical_reason,
     product_blocks_geoid,
@@ -104,29 +108,12 @@ def _srs_from_epsg(code):
 
 
 def _find_pdal():
-    return shutil.which("pdal") or (PDAL_BIN if os.path.isfile(PDAL_BIN) else None)
+    return resolve_pdal_bin() or (PDAL_BIN if os.path.isfile(PDAL_BIN) else None)
 
 
 def _find_egm96_grid():
     """Localiza una grilla EGM96 real instalada en el entorno."""
-    candidatos = [
-        os.environ.get("RAPTOR_EGM96_GRID", ""),
-        "/usr/share/proj/us_nga_egm96_15.tif",
-        "/usr/share/proj/egm96_15.gtx",
-        "/code/SuperBuild/install/share/proj/us_nga_egm96_15.tif",
-        "/code/SuperBuild/install/share/proj/egm96_15.gtx",
-    ]
-    try:
-        import pyproj
-
-        pdir = pyproj.datadir.get_data_dir()
-        candidatos.extend([os.path.join(pdir, "us_nga_egm96_15.tif"), os.path.join(pdir, "egm96_15.gtx")])
-    except Exception:
-        pass
-    for c in candidatos:
-        if c and os.path.isfile(c):
-            return c
-    return None
+    return find_egm96_grid()
 
 
 def parse_vertical_datum(raw):
@@ -672,10 +659,7 @@ def main():
 
     for root, dirs, files in os.walk(export_dir):
         for p in dirs + files:
-            try:
-                os.chmod(os.path.join(root, p), 0o666 if p in files else 0o777)
-            except OSError:
-                pass
+            safe_chmod(os.path.join(root, p), 0o666 if p in files else 0o777)
 
     print(
         f"\n✅ {n_ok} archivo(s) exportado(s) a {export_dir}"

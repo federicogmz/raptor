@@ -1,0 +1,36 @@
+[workspace]
+name = "raptor"
+version = "1.0.0"
+description = "RAPTOR UAV photogrammetric pipeline (multiplatform Linux + Windows)"
+channels = ["conda-forge"]
+platforms = ["linux-64", "win-64"]
+
+[dependencies]
+python = ">=3.12,<3.13"
+gdal = ">=3.8"
+pdal = ">=2.7"
+exiftool = "*"
+numpy = ">=1.26,<2"
+scipy = ">=1.10"
+pyproj = ">=3.6"
+pillow = "*"
+fastapi = "*"
+uvicorn-standard = "*"
+python-multipart = "*"
+
+[feature.dev.dependencies]
+pytest = "*"
+httpx = "*"
+ruff = "*"
+pytest-cov = "*"
+
+[environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+
+[tasks]
+webapp = "python -m webapp.main"
+cli = "python -m core.cli"
+doctor = "python -m core.cli doctor"
+test = { cmd = "pytest tests/ -q", env = { PYTHONUTF8 = "1" } }
+lint = "ruff check . && ruff format --check ."

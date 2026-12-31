@@ -37,9 +37,13 @@ from scipy import ndimage
 from scipy.spatial import ConvexHull
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_DIR = os.path.dirname(_SCRIPT_DIR)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
 
+from core.platform_utils import safe_chmod  # noqa: E402
 from gcp_utils import (  # noqa: E402
     SENSOR_PROJECT_DIR,
     project_vertical_provenance,
@@ -947,10 +951,7 @@ def _footprint_hull_mask(
         feat.SetField("area_m2", poly.Area())
         out_layer.CreateFeature(feat)
         out_ds = None
-        try:
-            os.chmod(geojson_out, 0o666)
-        except OSError:
-            pass
+        safe_chmod(geojson_out, 0o666)
 
     mem_ds = (ogr.GetDriverByName("MEM") or ogr.GetDriverByName("Memory")).CreateDataSource("hull")
     srs = osr.SpatialReference(wkt=target_wkt)
@@ -1049,8 +1050,13 @@ def trim_rgb():
             out_rgb[b].WriteArray(strip_b, 0, yoff)
         out_alpha.WriteArray((strip_valid * 255).astype(np.uint8), 0, yoff)
 
+    out.FlushCache()
+    out_alpha = None
+    out_rgb = None
+    band_rgb = None
     out = None
     ds = None
+    safe_chmod(tmp_path, 0o666)
     os.replace(tmp_path, RGB_PATH)
     print(f"✅ {RGB_PATH} (RGBA)")
 
@@ -1158,8 +1164,14 @@ def trim_multispectral():
             out_bands[b].WriteArray(masked_band, 0, yoff)
         alpha_band.WriteArray((strip_valid * 255).astype(np.float32), 0, yoff)
 
+    out.FlushCache()
+    out_bands = None
+    alpha_band = None
+    in_bands = None
+    in_alpha_band = None
     out = None
     ds = None
+    safe_chmod(tmp_path, 0o666)
     os.replace(tmp_path, MS_PATH)
     print(f"✅ {MS_PATH} ({nb} bandas + alpha: {', '.join(band_names)})")
 
@@ -1436,10 +1448,7 @@ def trim_dsm():
         o.GetRasterBand(1).SetNoDataValue(float("nan"))
         o.FlushCache()
         o = None
-        try:
-            os.chmod(tmp_dsm, 0o666)
-        except OSError:
-            pass
+        safe_chmod(tmp_dsm, 0o666)
         os.replace(tmp_dsm, DSM_PATH)
     finally:
         o = None

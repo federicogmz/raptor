@@ -12,6 +12,8 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.platform_utils import resolve_dji_irp
+
 _BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DJI_IRP = _BASE_DIR / "dji_thermal_sdk" / "utility" / "bin" / "linux" / "release_x64" / "dji_irp"
 
@@ -123,7 +125,11 @@ def build_dji_irp_cmd(
     reflection: float,
     dji_irp_bin: Optional[str] = None,
 ) -> List[str]:
-    bin_path = str(dji_irp_bin) if dji_irp_bin else str(DEFAULT_DJI_IRP)
+    if dji_irp_bin:
+        bin_path = str(dji_irp_bin)
+    else:
+        resolved_bin, _ = resolve_dji_irp(_BASE_DIR)
+        bin_path = str(resolved_bin) if resolved_bin is not None else str(DEFAULT_DJI_IRP)
     return [
         bin_path,
         "-s",
@@ -163,6 +169,12 @@ def run_dji_irp_extract(
     """
     if run_fn is None:
         run_fn = subprocess.run
+    if not dji_irp_bin:
+        resolved_bin, resolved_env = resolve_dji_irp(_BASE_DIR)
+        if resolved_bin is not None:
+            dji_irp_bin = str(resolved_bin)
+            if env is None:
+                env = resolved_env
     eff_humidity = float(humidity)
     cmd = build_dji_irp_cmd(
         src_jpg,

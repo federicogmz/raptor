@@ -80,7 +80,20 @@ def mem_available_mb():
     cgroup_avail = _cgroup_mem_available_mb()
     if proc_avail is not None and cgroup_avail is not None:
         return min(proc_avail, cgroup_avail)
-    return proc_avail if proc_avail is not None else cgroup_avail
+    if proc_avail is not None:
+        return proc_avail
+    if cgroup_avail is not None:
+        return cgroup_avail
+    # Fallback multiplataforma (Windows vía GlobalMemoryStatusEx; None en Linux)
+    try:
+        repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_dir not in sys.path:
+            sys.path.insert(0, repo_dir)
+        from core.platform_utils import get_available_ram_mb
+
+        return get_available_ram_mb()
+    except Exception:
+        return None
 
 
 def gpu_info():

@@ -1,0 +1,24 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal permissions for Raptor desktop WebView and local loopback backend.",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*"]
+  },
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "dialog:allow-ask",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://github.com/OpenDroneMap/ODM/releases*" },
+        { "url": "https://www.dji.com/downloads/softwares/dji-thermal-sdk*" }
+      ]
+    },
+    "allow-pick-directory",
+    "allow-open-in-file-manager",
+    "allow-get-desktop-info"
+  ]
+}

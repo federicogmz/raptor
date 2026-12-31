@@ -1,10 +1,40 @@
-"""Descubrimiento de corridas existentes en /app/runs."""
+"""Descubrimiento de corridas existentes en el directorio de corridas."""
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
-RUNS_ROOT = Path(os.environ.get("RAPTOR_RUNS_ROOT", "/app/runs"))
+from core.config import default_runs_dir, load_config
+from core.platform_utils import in_docker
+
+_WIN32_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _resolve_default_runs_root() -> Path:
+    env_root = os.environ.get("RAPTOR_RUNS_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    if in_docker() or Path("/app/runs").is_dir():
+        return Path("/app/runs")
+    try:
+        cfg_runs = load_config().runs_dir.strip()
+        if cfg_runs:
+            return Path(cfg_runs)
+    except Exception:
+        pass
+    return default_runs_dir()
+
+
+RUNS_ROOT = _resolve_default_runs_root()
 
 
 @dataclass
@@ -50,5 +80,7 @@ def scan_existing_runs():
 
 def sanitize_mission_name(raw: str) -> str:
     keep = [c if (c.isalnum() or c in "-_") else "_" for c in raw.strip()]
-    name = "".join(keep).strip("_") or "mision"
-    return name.lower()
+    name = ("".join(keep).strip("_") or "mision").lower()
+    if name in _WIN32_RESERVED_NAMES:
+        return f"mision_{name}"
+    return name

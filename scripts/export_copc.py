@@ -22,12 +22,18 @@ misión para tener la nube de puntos lista para abrir en QGIS/Potree.
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_DIR = os.path.dirname(_SCRIPT_DIR)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
+
+from core.platform_utils import resolve_pdal_bin, safe_chmod  # noqa: E402
 from gcp_utils import (  # noqa: E402
     project_vertical_provenance,
     publish_with_vertical,
@@ -63,8 +69,9 @@ PROJECTS = {
 
 
 def _pdal():
-    if shutil.which("pdal"):
-        return "pdal"
+    found = resolve_pdal_bin()
+    if found:
+        return found
     if os.path.isfile(PDAL_BIN):
         return PDAL_BIN
     return None
@@ -137,10 +144,7 @@ def main():
                 err_txt = r.stderr[:400] if r.returncode != 0 else "PDAL no generó el archivo temporal COPC"
                 print(f"  ❌ {src} → {dst}: {err_txt}")
                 return False
-            try:
-                os.chmod(tmp_dst, 0o666)
-            except OSError:
-                pass
+            safe_chmod(tmp_dst, 0o666)
             proj_dir = Path(src).parent.parent
             publish_with_vertical(tmp_dst, dst, project_vertical_provenance(proj_dir, sensor))
         finally:

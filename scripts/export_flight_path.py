@@ -22,6 +22,11 @@ import os
 import subprocess
 import sys
 
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
+from core.platform_utils import resolve_exiftool_bin, safe_chmod  # noqa: E402
+
 SOURCES = [
     ("rgb", "data/rgb_mosaico", ("*_V.JPG", "*_W.JPG")),
     ("thermal", "data/termica_mosaico", ("*_T.JPG",)),
@@ -29,7 +34,9 @@ SOURCES = [
 ]
 THERMAL_EXTS = (".jpg", ".jpeg", ".tif", ".tiff")
 OUT = "outputs/flight_path.geojson"
-BOUNDS = "geovisor/tiles/bounds.json"
+_DEFAULT_TILES_DIR = os.environ.get("RAPTOR_TILES_DIR") or "geovisor/tiles"
+TILES_DIR = _DEFAULT_TILES_DIR
+BOUNDS = os.path.join(TILES_DIR, "bounds.json")
 
 
 def _collect_thermal_images(folder):
@@ -62,9 +69,12 @@ def read_gps(paths):
         return []
     out = []
     # -@ desde stdin: la lista de archivos puede superar el límite de ARG_MAX.
+    exiftool_bin = resolve_exiftool_bin() or "exiftool"
     r = subprocess.run(
         [
-            "exiftool",
+            exiftool_bin,
+            "-charset",
+            "filename=UTF8",
             "-j",
             "-n",
             "-GPSLatitude",
@@ -78,6 +88,7 @@ def read_gps(paths):
         input="\n".join(paths),
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if r.returncode != 0 and not r.stdout.strip():
         return []
@@ -193,18 +204,18 @@ def main():
             )
             return 1
 
-    with open(OUT, "w") as f:
+    with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"type": "FeatureCollection", "features": features}, f)
-    try:
-        os.chmod(OUT, 0o666)
-    except OSError:
-        pass
+    safe_chmod(OUT, 0o666)
     print(f"✅ {OUT} ({total} capturas)")
 
     # bounds.json provisorio: solo si generate_tiles.py todavía no escribió el
     # definitivo. Sin esto el geovisor no sabe dónde centrar y abre en el
     # océano; con esto abre sobre la zona del vuelo desde el minuto uno.
-    if not os.path.exists(BOUNDS):
+    bounds_path = BOUNDS
+    if bounds_path == os.path.join(_DEFAULT_TILES_DIR, "bounds.json") and os.environ.get("RAPTOR_TILES_DIR"):
+        bounds_path = os.path.join(os.environ["RAPTOR_TILES_DIR"], "bounds.json")
+    if not os.path.exists(bounds_path):
         lats = [
             c[1] for ft in features if ft["geometry"]["type"] == "LineString" for c in ft["geometry"]["coordinates"]
         ]
@@ -212,8 +223,8 @@ def main():
             c[0] for ft in features if ft["geometry"]["type"] == "LineString" for c in ft["geometry"]["coordinates"]
         ]
         if lats and lons:
-            os.makedirs(os.path.dirname(BOUNDS), exist_ok=True)
-            with open(BOUNDS, "w") as f:
+            os.makedirs(os.path.dirname(bounds_path), exist_ok=True)
+            with open(bounds_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "center": [sum(lats) / len(lats), sum(lons) / len(lons)],
@@ -225,11 +236,8 @@ def main():
                     },
                     f,
                 )
-            try:
-                os.chmod(BOUNDS, 0o666)
-            except OSError:
-                pass
-            print(f"✅ {BOUNDS} (provisorio, centro del vuelo)")
+            safe_chmod(bounds_path, 0o666)
+            print(f"✅ {bounds_path} (provisorio, centro del vuelo)")
     return 0
 
 

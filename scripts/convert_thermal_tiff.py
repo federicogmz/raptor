@@ -32,6 +32,7 @@ from odm_staging import has_gps_coords, read_exif_tags_batch, run_exiftool_batch
 _REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_DIR not in sys.path:
     sys.path.insert(0, _REPO_DIR)
+from core.platform_utils import is_windows, resolve_dji_irp, resolve_exiftool_bin  # noqa: E402
 from core.thermal_params import (  # noqa: E402
     SIATA_DISTANCE,
     SIATA_EMISSIVITY,
@@ -56,8 +57,35 @@ NPROCS = safe_concurrency(0.33, override=int(_override) if _override else None)
 
 # ── Configuración ──────────────────────────────────────────────────
 _BASE = os.path.dirname(os.path.abspath(__file__))
-SDK_LIB_DIR = os.path.join(_BASE, "..", "dji_thermal_sdk/tsdk-core/lib/linux/release_x64")
-DJI_IRP = os.path.join(_BASE, "..", "dji_thermal_sdk/utility/bin/linux/release_x64/dji_irp")
+_DEFAULT_SDK_LIB_DIR = os.path.join(_BASE, "..", "dji_thermal_sdk/tsdk-core/lib/linux/release_x64")
+_RESOLVED_DJI_IRP, _ = resolve_dji_irp(_REPO_DIR)
+_DEFAULT_DJI_IRP = (
+    str(_RESOLVED_DJI_IRP)
+    if _RESOLVED_DJI_IRP is not None
+    else os.path.join(_BASE, "..", "dji_thermal_sdk/utility/bin/linux/release_x64/dji_irp")
+)
+SDK_LIB_DIR = _DEFAULT_SDK_LIB_DIR
+DJI_IRP = _DEFAULT_DJI_IRP
+
+
+def _effective_dji_irp():
+    """Resuelve `(dji_irp_bin, env)` respetando overrides/monkeypatches de `DJI_IRP`/`SDK_LIB_DIR`."""
+    resolved_bin, resolved_env = resolve_dji_irp(_REPO_DIR)
+    if DJI_IRP != _DEFAULT_DJI_IRP:
+        bin_path = DJI_IRP
+    elif resolved_bin is not None:
+        bin_path = str(resolved_bin)
+    else:
+        bin_path = DJI_IRP
+
+    env = dict(resolved_env) if resolved_env else os.environ.copy()
+    if not is_windows():
+        lib_dir = SDK_LIB_DIR
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        if lib_dir and lib_dir not in existing_ld.split(":"):
+            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{existing_ld}" if existing_ld else lib_dir
+    return bin_path, env
+
 
 # Parámetros ambientales (estándar operativo SIATA para calibración con dji_irp).
 EMISSIVITY = SIATA_EMISSIVITY
@@ -142,8 +170,7 @@ def convert_one(
     distance = cfg["distance"]
     reflection = cfg["reflection"]
 
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = SDK_LIB_DIR + ":" + env.get("LD_LIBRARY_PATH", "")
+    dji_irp_bin, env = _effective_dji_irp()
 
     with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as tmp:
         raw_path = tmp.name
@@ -157,7 +184,7 @@ def convert_one(
             distance=distance,
             reflection=reflection,
             env=env,
-            dji_irp_bin=DJI_IRP,
+            dji_irp_bin=dji_irp_bin,
             run_fn=subprocess.run,
         )
         if not ok:
@@ -321,7 +348,17 @@ def _has_core_exif(exif: Optional[dict]) -> bool:
 
 def _build_exiftool_cmd(src_spec, dst_tif=None):
     """Construye comando exiftool conservando `@drone-dji:*` como atributos."""
-    cmd = ["exiftool", "-api", "Compact=Shorthand", "-overwrite_original", "-tagsfromfile", src_spec] + _EXIF_COPY_TAGS
+    exiftool_bin = resolve_exiftool_bin() or "exiftool"
+    cmd = [
+        exiftool_bin,
+        "-charset",
+        "filename=UTF8",
+        "-api",
+        "Compact=Shorthand",
+        "-overwrite_original",
+        "-tagsfromfile",
+        src_spec,
+    ] + _EXIF_COPY_TAGS
     if dst_tif is not None:
         cmd.append(dst_tif)
     else:
@@ -460,8 +497,9 @@ def main():
         print(f"❌ Error detectando backend térmico: {exc}")
         sys.exit(1)
 
-    if backend == BACKEND_DJI_DIRP and not os.path.isfile(DJI_IRP):
-        print(f"❌ dji_irp no encontrado en {DJI_IRP}")
+    eff_dji_irp, _ = _effective_dji_irp()
+    if backend == BACKEND_DJI_DIRP and not os.path.isfile(eff_dji_irp):
+        print(f"❌ dji_irp no encontrado en {eff_dji_irp}")
         print("   Extrae el SDK: unzip dji_thermal_sdk_v1.8_20250829.zip -d dji_thermal_sdk/")
         sys.exit(1)
 

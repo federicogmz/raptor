@@ -25,20 +25,25 @@ Uso:
 """
 
 import asyncio
-import collections
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import html as html_lib
 import json
 import math
 import os
-import re
+import secrets
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.params import Param as _FastAPIParam
 from pydantic.fields import FieldInfo as _PydanticFieldInfo
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -57,12 +62,44 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core import scan as core_scan
 from core import thermal_sensors
+from core.config import (
+    RaptorConfig,
+    apply_config_tool_env,
+    config_file_path,
+    default_cache_dir,
+    default_runs_dir,
+    load_config,
+    save_config,
+)
+from core.odm_native import probe_odm_native
+from core.platform_utils import (
+    check_free_disk_bytes,
+    is_unc_path,
+    is_windows,
+    is_within_root,
+    native_subprocess_env,
+    resolve_dji_irp,
+    resolve_exiftool_bin,
+    resolve_pdal_bin,
+    resolve_zenith_bin,
+    runtime_mode,
+)
 from core.runner import PipelineRun, activate_mission, deactivate_mission, normalize_mode, parse_progress_events
 from core.scan import RUNS_ROOT, sanitize_mission_name, scan_existing_runs
+from core.sources import (
+    add_linked_folder,
+    clear_linked_folders,
+    disambiguate_virtual_paths,
+    iter_source_files as iter_source_pairs,
+    load_linked_folders,
+    remove_linked_folder,
+)
 from core.thermal_params import resolve_thermal_params
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from hardware import detect_hardware  # noqa: E402 — diagnóstico de hardware/GPU/RAM
 from hardware import estimate_message  # noqa: E402 — mensaje de calidad del formulario
 from hardware import preset as hw_preset  # noqa: E402 — valida el nombre del preset
 from export_products import CATALOG as EXPORT_CATALOG  # noqa: E402 — misma fuente que export_products.py
@@ -76,7 +113,6 @@ from gcp_utils import (  # noqa: E402 — SSOT validación/resumen/guardas GCP
     validate_gcp_for_mission,
     validate_gcp_text,
 )
-from source_filter import iter_source_files  # noqa: E402 — misma poda que setup-data*.sh
 
 _DEFAULT_APP_DIR = "/app" if Path("/app/geovisor").is_dir() else str(Path(__file__).resolve().parent.parent)
 APP_DIR = Path(os.environ.get("RAPTOR_APP_DIR", _DEFAULT_APP_DIR))
@@ -85,6 +121,72 @@ GEOVISOR_DIR = APP_DIR / "geovisor"
 
 UPLOAD_KINDS = ("rgb_thermal", "multispectral")
 VALID_MODES = ("2.5d", "3d", "thermal-convert")
+
+# Allowlist estricta de extensiones aceptadas por POST /api/upload (S3).
+# Rechaza ejecutables/scripts (.exe, .dll, .so, .bat, .cmd, .ps1, .sh, .py, .vbs, .msi) y dotfiles.
+ALLOWED_UPLOAD_EXTENSIONS = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".tif",
+        ".tiff",
+        ".png",
+        ".dng",
+        ".mrk",
+        ".obs",
+        ".nav",
+        ".bin",
+        ".rjpeg",
+        ".txt",
+        ".csv",
+        ".json",
+        ".geojson",
+        ".xml",
+        ".kml",
+        ".kmz",
+        ".prj",
+        ".dbf",
+        ".shp",
+        ".shx",
+        ".cpg",
+        ".las",
+        ".laz",
+        ".copc",
+        ".zip",
+        ".yaml",
+        ".yml",
+    }
+)
+
+_ALLOWED_SETTINGS_KEYS = frozenset(
+    {
+        "runs_dir",
+        "cache_dir",
+        "export_dir",
+        "import_roots",
+        "odm_native_path",
+        "dji_sdk_dir",
+    }
+)
+
+_MISSION_SUBDIRS = ("processing", "outputs", "preprocessing", "data", "tiles")
+_MISSION_EVIDENCE_DIRS = ("raw", "outputs", "processing", "preprocessing", "tiles")
+_MISSION_EVIDENCE_FILES = ("progress.ndjson", "area_afectada_experto.geojson")
+
+# Token de sesión para modo nativo (M7/O3). Tauri inyecta RAPTOR_SESSION_TOKEN;
+# en modo CLI nativo se genera uno efímero por proceso con CSPRNG.
+SESSION_TOKEN: str = os.environ.get("RAPTOR_SESSION_TOKEN", "").strip() or secrets.token_hex(32)
+
+# Misión activa en memoria para aislamiento nativo sin symlinks globales (M2/M3).
+_active_mission: str | None = None
+
+
+def _session_token() -> str:
+    env_tok = os.environ.get("RAPTOR_SESSION_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    return SESSION_TOKEN
+
 
 # ── Exportación de la entrega ───────────────────────────────────────────
 # Catálogo y formatos los define scripts/export_products.py; acá solo se
@@ -116,97 +218,221 @@ EXPORT_VECTOR_FORMATS = ("geojson", "gpkg", "shp", "kml")
 # EXPORT_MOUNT es configurable solo para poder probarlo sin escribir en /: en
 # producción siempre es /export, que es donde monta el lanzador.
 def _normalize_host_dir(v):
-    """os.path.normpath, no solo rstrip("/") — sin esto, un valor con "./"
-    o ".." sin resolver (p.ej. EXPORT_HOST_DIR=".../raptor/./entregas", que
-    podía pasar antes por cómo el lanzador `raptor` armaba la ruta) nunca
-    hace match de prefijo contra una ruta que SÍ llega normalizada
-    (host_a_contenedor() normaliza la ruta entrante) — el resultado es un
-    "está fuera de la carpeta montada" apuntando, de forma confusa, a la
-    carpeta correcta. El lanzador ya normaliza de su lado (ver abs() en
-    ./raptor); esto es la misma garantía por si la variable llega de otro
-    lado (un `docker run -e` a mano, por ejemplo)."""
-    return os.path.normpath(v) if v else v
+    """Normaliza rutas de host con `os.path.normpath` preservando raíces (`/` y `D:\\`)."""
+    if not v:
+        return ""
+    text = str(v).strip()
+    if not text:
+        return ""
+    return os.path.normpath(text)
 
 
-EXPORT_MOUNT = os.environ.get("EXPORT_MOUNT", "/export").rstrip("/")
-EXPORT_HOST_DIR = _normalize_host_dir(os.environ.get("EXPORT_HOST_DIR", "").rstrip("/"))
+def _relative_if_within(path_str: str, root_str: str) -> Path | None:
+    """Devuelve `Path` relativo si `path_str` cae dentro de `root_str`, o `None`.
+
+    Usa `core.platform_utils.is_within_root` para rechazar rutas UNC, manejar
+    raíces de unidad Windows (`D:\\`) y evitar falsos positivos de prefijo o
+    cruce de unidades (`D:` vs `E:`).
+    """
+    if not path_str or not root_str:
+        return None
+    if is_unc_path(path_str) or is_unc_path(root_str):
+        return None
+    if not is_within_root(path_str, root_str):
+        return None
+    try:
+        p_res = Path(path_str).resolve()
+        r_res = Path(root_str).resolve()
+        return p_res.relative_to(r_res)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _init_io_paths() -> tuple[str, str, str, str, list[str]]:
+    env_exp_mount = os.environ.get("EXPORT_MOUNT")
+    env_exp_host = os.environ.get("EXPORT_HOST_DIR")
+    env_imp_mount = os.environ.get("IMPORT_MOUNT")
+    env_imp_host = os.environ.get("IMPORT_HOST_DIR")
+
+    if runtime_mode() == "native":
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = RaptorConfig()
+        exp_host = _normalize_host_dir(env_exp_host if env_exp_host is not None else cfg.export_dir)
+        exp_mount = _normalize_host_dir(env_exp_mount if env_exp_mount is not None else exp_host)
+        if env_imp_host is not None:
+            imp_host = _normalize_host_dir(env_imp_host)
+            imp_mount = _normalize_host_dir(env_imp_mount if env_imp_mount is not None else imp_host)
+            imp_roots = [imp_host] if imp_host else []
+        else:
+            imp_roots = [_normalize_host_dir(r) for r in cfg.import_roots if str(r or "").strip()]
+            imp_host = imp_roots[0] if imp_roots else ""
+            imp_mount = _normalize_host_dir(env_imp_mount if env_imp_mount is not None else imp_host)
+        return exp_mount, exp_host, imp_mount, imp_host, imp_roots
+
+    exp_mount = _normalize_host_dir(env_exp_mount if env_exp_mount is not None else "/export")
+    exp_host = _normalize_host_dir(env_exp_host or "")
+    imp_mount = _normalize_host_dir(env_imp_mount if env_imp_mount is not None else "/import")
+    imp_host = _normalize_host_dir(env_imp_host or "")
+    imp_roots = [imp_host] if imp_host else []
+    return exp_mount, exp_host, imp_mount, imp_host, imp_roots
+
+
+EXPORT_MOUNT, EXPORT_HOST_DIR, IMPORT_MOUNT, IMPORT_HOST_DIR, IMPORT_ROOTS = _init_io_paths()
+
+
+def _apply_native_config(cfg: RaptorConfig) -> None:
+    """Aplica en vivo `RaptorConfig` sobre las rutas efectivas en memoria."""
+    global RUNS_ROOT, EXPORT_MOUNT, EXPORT_HOST_DIR, IMPORT_MOUNT, IMPORT_HOST_DIR, IMPORT_ROOTS
+
+    runs_str = (cfg.runs_dir or "").strip() or str(default_runs_dir())
+    new_runs = Path(runs_str)
+    try:
+        new_runs.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    RUNS_ROOT = new_runs
+    core_scan.RUNS_ROOT = new_runs
+
+    cache_str = (cfg.cache_dir or "").strip()
+    if cache_str:
+        try:
+            Path(cache_str).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    exp_str = _normalize_host_dir(cfg.export_dir)
+    if exp_str:
+        try:
+            Path(exp_str).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    EXPORT_HOST_DIR = exp_str
+    EXPORT_MOUNT = exp_str
+
+    imp_roots = [_normalize_host_dir(r) for r in (cfg.import_roots or []) if str(r or "").strip()]
+    IMPORT_ROOTS = imp_roots
+    IMPORT_HOST_DIR = imp_roots[0] if imp_roots else ""
+    IMPORT_MOUNT = IMPORT_HOST_DIR
+
+
+def _allowed_import_roots() -> list[str] | None:
+    """Raíces de importación válidas para revalidar el manifiesto de fuentes."""
+    roots: list[str] = []
+    seen: set[str] = set()
+    for raw in (IMPORT_MOUNT, IMPORT_HOST_DIR, *IMPORT_ROOTS):
+        if not raw or is_unc_path(raw):
+            continue
+        norm = _normalize_host_dir(raw)
+        key = os.path.normcase(norm)
+        if key not in seen and os.path.isdir(norm):
+            seen.add(key)
+            roots.append(norm)
+    return roots or None
 
 
 def export_disponible():
-    """La exportación solo se ofrece si hay una carpeta del host montada."""
-    return bool(EXPORT_HOST_DIR) and os.path.isdir(EXPORT_MOUNT)
-
-
-# ── Importar fotos ya presentes en el disco del servidor ────────────────
-# Cuando la webapp corre en la MISMA máquina donde están las fotos (el caso
-# de campo típico: un solo equipo, sin red de por medio), subir por el
-# navegador es leer todo el archivo a memoria del cliente + mandarlo por
-# HTTP para volver a escribirlo en el mismo disco — con cientos de fotos de
-# varios GB en total, eso es minutos de tráfico local para copiar algo que
-# ya está ahí. Mismo patrón que la exportación (./raptor webapp --import
-# DIR monta esa carpeta del host, de solo lectura, y expone su ruta real
-# para que el formulario la muestre): en vez de subir, el usuario apunta a
-# una ruta del host y el servidor copia directo en el filesystem, sin pasar
-# por el navegador.
-IMPORT_MOUNT = os.environ.get("IMPORT_MOUNT", "/import").rstrip("/")
-IMPORT_HOST_DIR = _normalize_host_dir(os.environ.get("IMPORT_HOST_DIR", "").rstrip("/"))
+    """La exportación solo se ofrece si hay una carpeta del host disponible."""
+    return bool(EXPORT_HOST_DIR) and bool(EXPORT_MOUNT) and os.path.isdir(EXPORT_MOUNT)
 
 
 def import_disponible():
-    return bool(IMPORT_HOST_DIR) and os.path.isdir(IMPORT_MOUNT)
+    if bool(IMPORT_HOST_DIR) and bool(IMPORT_MOUNT) and os.path.isdir(IMPORT_MOUNT):
+        return True
+    if runtime_mode() == "native":
+        return any(r and os.path.isdir(r) for r in IMPORT_ROOTS)
+    return False
 
 
 def import_host_a_contenedor(ruta_host):
-    """Traduce una ruta del host (dentro de IMPORT_HOST_DIR) a su ruta
-    dentro del contenedor. None si no hay carpeta montada o la ruta cae
-    fuera de ella — mismo criterio que host_a_contenedor() para export,
-    pero de SOLO LECTURA (import nunca escribe ahí)."""
+    """Traduce una ruta del host (dentro de IMPORT_HOST_DIR o IMPORT_ROOTS) a su ruta
+    local/contenedor. None si no hay carpeta disponible o la ruta cae fuera."""
     if not import_disponible():
         return None
-    ruta = os.path.normpath(ruta_host.rstrip("/") or IMPORT_HOST_DIR)
-    if ruta == IMPORT_HOST_DIR:
-        return IMPORT_MOUNT
-    prefijo = IMPORT_HOST_DIR + os.sep
-    if not ruta.startswith(prefijo):
+    raw = str(ruta_host or "").strip()
+    if not raw:
+        if IMPORT_MOUNT and os.path.isdir(IMPORT_MOUNT):
+            return IMPORT_MOUNT
+        for r in IMPORT_ROOTS:
+            if r and os.path.isdir(r):
+                return r
         return None
-    return os.path.join(IMPORT_MOUNT, ruta[len(prefijo) :])
+    if is_unc_path(raw):
+        return None
+
+    if IMPORT_HOST_DIR and IMPORT_MOUNT:
+        rel = _relative_if_within(raw, IMPORT_HOST_DIR)
+        if rel is not None:
+            return IMPORT_MOUNT if rel == Path(".") else os.path.join(IMPORT_MOUNT, str(rel))
+
+    if runtime_mode() == "native":
+        for root in IMPORT_ROOTS:
+            if not root or not os.path.isdir(root):
+                continue
+            rel = _relative_if_within(raw, root)
+            if rel is not None:
+                return root if rel == Path(".") else os.path.join(root, str(rel))
+
+    return None
 
 
 def import_contenedor_a_host(ruta_cont):
-    """Inversa de import_host_a_contenedor() — para mostrarle al usuario una
-    ruta que reconoce en su propio disco (el explorador de carpetas de
-    /api/import/browse, y la lista de "ya agregadas" del status) en vez de
-    la ruta interna /import/... del contenedor."""
-    if not IMPORT_HOST_DIR:
+    """Inversa de import_host_a_contenedor() para mostrar rutas del disco del usuario."""
+    if not ruta_cont:
         return ruta_cont
-    ruta_cont = os.path.normpath(ruta_cont)
-    if ruta_cont == IMPORT_MOUNT:
-        return IMPORT_HOST_DIR
-    prefijo = IMPORT_MOUNT + os.sep
-    if ruta_cont.startswith(prefijo):
-        return os.path.join(IMPORT_HOST_DIR, ruta_cont[len(prefijo) :])
-    return ruta_cont
+    if not IMPORT_HOST_DIR or not IMPORT_MOUNT:
+        return str(ruta_cont)
+    rel = _relative_if_within(str(ruta_cont), IMPORT_MOUNT)
+    if rel is not None:
+        return IMPORT_HOST_DIR if rel == Path(".") else os.path.join(IMPORT_HOST_DIR, str(rel))
+    return str(ruta_cont)
 
 
 def host_a_contenedor(ruta_host):
-    """Traduce una ruta del host a la ruta equivalente dentro del contenedor.
+    """Traduce una ruta del host a la ruta equivalente local/contenedor.
 
-    Devuelve None si cae fuera de la carpeta montada — que es el único
-    subárbol del host que este proceso puede escribir.
+    Devuelve None si cae fuera de la carpeta de exportación configurada/montada.
     """
     if not export_disponible():
         return None
-    ruta = os.path.normpath(ruta_host.rstrip("/") or EXPORT_HOST_DIR)
-    if ruta == EXPORT_HOST_DIR:
-        return EXPORT_MOUNT
-    prefijo = EXPORT_HOST_DIR + os.sep
-    if not ruta.startswith(prefijo):
+    raw = str(ruta_host or "").strip() or EXPORT_HOST_DIR
+    if is_unc_path(raw):
         return None
-    return os.path.join(EXPORT_MOUNT, ruta[len(prefijo) :])
+    rel = _relative_if_within(raw, EXPORT_HOST_DIR)
+    if rel is None:
+        return None
+    return EXPORT_MOUNT if rel == Path(".") else os.path.join(EXPORT_MOUNT, str(rel))
 
 
-app = FastAPI(title="RAPTOR UAV photogrammetric pipeline")
-RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+def _cleanup_stale_deletions(runs_root: Path) -> None:
+    """Limpieza best-effort de carpetas `.borrando_*` residuales al arrancar."""
+    if not runs_root.is_dir():
+        return
+    try:
+        for entry in runs_root.iterdir():
+            if entry.is_dir() and entry.name.startswith(".borrando_"):
+                threading.Thread(
+                    target=shutil.rmtree,
+                    args=(entry,),
+                    kwargs={"ignore_errors": True},
+                    daemon=True,
+                ).start()
+    except OSError:
+        pass
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    _cleanup_stale_deletions(RUNS_ROOT)
+    yield
+
+
+app = FastAPI(title="RAPTOR UAV photogrammetric pipeline", lifespan=_lifespan)
 
 
 # StaticFiles no manda Cache-Control — sin eso, el navegador puede quedarse
@@ -252,6 +478,123 @@ app.add_middleware(NoCacheStaticMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
+# ── Seguridad nativa loopback / CSRF / token (M7, O2, O3) ────────────────
+_MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+
+
+def _is_valid_port_str(port_str: str) -> bool:
+    if not port_str or not port_str.isdigit():
+        return False
+    val = int(port_str)
+    return 1 <= val <= 65535
+
+
+def _is_allowed_loopback_host(host_header: str) -> bool:
+    """Valida el header HTTP `Host` contra loopback (`127.0.0.1`, `localhost`, `[::1]`).
+
+    Acepta `testserver` únicamente cuando `RAPTOR_TESTING=1` está definido.
+    """
+    raw = (host_header or "").strip().lower()
+    if not raw or any(ch in raw for ch in (" ", "\t", "/", "\\", "@", "\r", "\n")):
+        return False
+
+    testing = os.environ.get("RAPTOR_TESTING", "").strip() == "1"
+
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return False
+        host_part = raw[1:end]
+        rest = raw[end + 1 :]
+        if host_part != "::1":
+            return False
+        if not rest:
+            return True
+        if rest.startswith(":"):
+            return _is_valid_port_str(rest[1:])
+        return False
+
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        if not _is_valid_port_str(port_part):
+            return False
+    else:
+        host_part = raw
+
+    if host_part in ("127.0.0.1", "localhost"):
+        return True
+    if testing and host_part == "testserver":
+        return True
+    return False
+
+
+def _is_allowed_loopback_origin(origin_header: str) -> bool:
+    """Valida que `Origin` apunte a loopback (`127.0.0.1`, `localhost`, `::1`)."""
+    raw = (origin_header or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname in ("127.0.0.1", "localhost", "::1"):
+        return True
+    if os.environ.get("RAPTOR_TESTING", "").strip() == "1" and hostname == "testserver":
+        return True
+    return False
+
+
+class NativeSecurityMiddleware(BaseHTTPMiddleware):
+    """Protección loopback, anti-CSRF y token de sesión activa solo en modo nativo."""
+
+    async def dispatch(self, request: Request, call_next):
+        if runtime_mode() != "native":
+            return await call_next(request)
+
+        host_hdr = request.headers.get("host", "")
+        if not _is_allowed_loopback_host(host_hdr):
+            return JSONResponse(status_code=403, content={"detail": "Host header not allowed in native mode"})
+
+        if request.method.upper() in _MUTATING_METHODS:
+            sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sfs == "cross-site":
+                return JSONResponse(status_code=403, content={"detail": "Cross-site request rejected"})
+
+            origin = (request.headers.get("origin") or "").strip()
+            if origin and not _is_allowed_loopback_origin(origin):
+                return JSONResponse(status_code=403, content={"detail": "Origin not allowed in native mode"})
+
+            provided = (request.headers.get("x-raptor-token") or "").strip()
+            expected = _session_token()
+            if not provided or not hmac.compare_digest(provided, expected):
+                return JSONResponse(status_code=403, content={"detail": "Missing or invalid X-Raptor-Token"})
+
+        return await call_next(request)
+
+
+app.add_middleware(NativeSecurityMiddleware)
+
+
+def _inject_raptor_token_meta(html_text: str) -> str:
+    """Inyecta `<meta name="raptor-token" content="...">` en HTML servido en modo nativo (O3)."""
+    if runtime_mode() != "native":
+        return html_text
+    tok = html_lib.escape(_session_token(), quote=True)
+    meta_tag = f'<meta name="raptor-token" content="{tok}">'
+    low = html_text.lower()
+    idx = low.find("<head>")
+    if idx >= 0:
+        insert_at = idx + len("<head>")
+        return html_text[:insert_at] + "\n" + meta_tag + html_text[insert_at:]
+    idx_close = low.find("</head>")
+    if idx_close >= 0:
+        return html_text[:idx_close] + meta_tag + "\n" + html_text[idx_close:]
+    return meta_tag + "\n" + html_text
+
+
 # ── Clasificación de archivos crudos ────────────────────────────────────
 # Los mismos sufijos que busca docker/setup-data.sh recursivamente. Se
 # clasifica acá para poder decirle al usuario QUÉ subió realmente (y qué le
@@ -283,10 +626,19 @@ def classify_files(names, base_dir=None):
     # el total por sí solo no dice si el vuelo está completo (ver
     # _incomplete_captures).
     counts["ms_bands"] = {b: 0 for b in MS_BANDS}
-    check_non_dirp = base_dir is not None and thermal_sensors.non_dirp_enabled()
+    non_dirp = thermal_sensors.non_dirp_enabled()
     base_dir_str = str(base_dir) if base_dir is not None else ""
-    for n in names:
-        bname = os.path.basename(n)
+    virtual_names: list[str] = []
+    for item in names:
+        if isinstance(item, tuple) and len(item) == 2:
+            vrel, rpath = str(item[0]), item[1]
+            real_path_str = str(rpath) if rpath is not None else ""
+        else:
+            vrel = str(item)
+            real_path_str = os.path.join(base_dir_str, vrel) if base_dir is not None else ""
+        virtual_names.append(vrel)
+
+        bname = os.path.basename(vrel)
         u = bname.upper()
         stem, dot, _ext = u.rpartition(".")
         if dot and stem.endswith("_MASK"):
@@ -303,7 +655,7 @@ def classify_files(names, base_dir=None):
         elif u.endswith(("_V.JPG", "_V.JPEG", "_W.JPG", "_W.JPEG", "_Z.JPG", "_Z.JPEG")):
             counts["rgb"] += 1
         elif u.endswith((".JPG", ".JPEG", ".TIF", ".TIFF")):
-            if check_non_dirp and _is_thermal_cached(os.path.join(base_dir_str, n)):
+            if non_dirp and real_path_str and _is_thermal_cached(real_path_str):
                 counts["thermal"] += 1
             else:
                 counts["rgb"] += 1
@@ -312,7 +664,7 @@ def classify_files(names, base_dir=None):
         else:
             counts["otros"] += 1
     counts["total"] = sum(counts[k] for k in ("rgb", "thermal", "ms", "dband", "otros"))
-    counts["incompletas"] = _incomplete_captures(names) if counts["ms"] else []
+    counts["incompletas"] = _incomplete_captures(virtual_names) if counts["ms"] else []
     return counts
 
 
@@ -337,16 +689,32 @@ def _incomplete_captures(names):
     return sorted((p, sorted(b)) for p, b in capturas.items() if len(b) != len(MS_BANDS))
 
 
+def _mission_source_pairs(
+    dest_dir: Path,
+    mission_dir: Path | None = None,
+    kind: str | None = None,
+) -> list[tuple[str, Path]]:
+    """Devuelve pares `(virtual_rel, real_path)` desde `raw/<kind>/`, symlinks y manifiesto externo."""
+    if mission_dir is None and kind is None and dest_dir.parent.name == "raw":
+        mission_dir = dest_dir.parent.parent
+        kind = dest_dir.name
+    return iter_source_pairs(
+        dest_dir,
+        mission_dir=mission_dir,
+        kind=kind,
+        allowed_roots=_allowed_import_roots(),
+    )
+
+
+def _classify_mission_kind(mission_dir: Path, kind: str) -> dict:
+    """Clasifica archivos de `raw/<kind>` + manifiesto externo leyendo `real_path` directamente (O4)."""
+    pairs = _mission_source_pairs(mission_dir / "raw" / kind, mission_dir=mission_dir, kind=kind)
+    return classify_files(pairs)
+
+
 def _listdir_names(d: Path):
-    """Rutas relativas bajo `d`, usando `iter_source_files` para
-    aplicar exactamente la misma poda de subcarpetas auxiliares
-    (`audiovisual`, `panoramicas`, `videos`, `calib`) que `setup-data*.sh`.
-    Preserva symlinks de nivel 1 creados por `import_local()`.
-    Nota: las subidas directas vía `/api/upload` llegan aplanadas por
-    `basename` en `raw/<kind>/`, por lo que esa vía no conserva subcarpetas.
-    """
-    d_str = str(d)
-    return [os.path.relpath(p, d_str) for p in iter_source_files(d)]
+    """Rutas virtuales POSIX bajo `d` (+ manifiesto externo si aplica) vía `core.sources`."""
+    return [vrel for vrel, _rpath in _mission_source_pairs(d)]
 
 
 def _link_one_folder(dest_dir: Path, src_root: str) -> str:
@@ -358,7 +726,7 @@ def _link_one_folder(dest_dir: Path, src_root: str) -> str:
     for entry in dest_dir.iterdir():
         if entry.is_symlink() and os.path.realpath(entry) == real_src:
             return entry.name
-    base = os.path.basename(src_root.rstrip("/")) or "carpeta"
+    base = Path(src_root).name or "carpeta"
     name, i = base, 2
     while (dest_dir / name).exists():
         name = f"{base}-{i}"
@@ -367,36 +735,81 @@ def _link_one_folder(dest_dir: Path, src_root: str) -> str:
     return name
 
 
-def _add_import_folder(dest_dir: Path, src_root: str) -> str:
-    """Agrega src_root como una carpeta más adentro de dest_dir (raw/<kind>/),
-    que a partir de ahora SIEMPRE es un directorio real que contiene un
-    symlink por cada carpeta fuente elegida — nunca copia ni un byte.
+def _add_import_folder(
+    dest_dir: Path,
+    src_root: str,
+    *,
+    mission_dir: Path | None = None,
+    kind: str | None = None,
+) -> str:
+    """Agrega `src_root` a `raw/<kind>/` intentando `os.symlink` primero y cayendo
+    al manifiesto externo `raw/linked_<kind>.json` ante `OSError` o `RAPTOR_LINK_MANIFEST=1`."""
+    if mission_dir is None and kind is None and dest_dir.parent.name == "raw":
+        mission_dir = dest_dir.parent.parent
+        kind = dest_dir.name
 
-    dest_dir puede llegar siendo un symlink de TOPE directo a una sola
-    carpeta (el diseño anterior, de una sola fuente por kind): se migra acá
-    mismo antes de agregar la nueva, preservando la que ya estaba como la
-    primera entrada, sin perder nada."""
-    if dest_dir.is_symlink():
-        old_target = os.readlink(dest_dir)
-        dest_dir.unlink()
-        dest_dir.mkdir(parents=True)
-        _link_one_folder(dest_dir, old_target)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    return _link_one_folder(dest_dir, src_root)
+    force_manifest = os.environ.get("RAPTOR_LINK_MANIFEST", "").strip() == "1"
+    if force_manifest and mission_dir is not None and kind is not None:
+        entry = add_linked_folder(
+            mission_dir,
+            kind,
+            Path(src_root).name or "carpeta",
+            src_root,
+            allowed_roots=_allowed_import_roots(),
+        )
+        return entry["name"]
 
-
-def _imported_folders(dest_dir: Path):
-    """Carpetas fuente ya agregadas a raw/<kind>/ (para que la UI las
-    liste con opción de sacar una sola, sin tener que vaciar todo)."""
-    if not dest_dir.is_dir() or dest_dir.is_symlink():
-        return []
-    out = []
     try:
-        for entry in dest_dir.iterdir():
-            if entry.is_symlink():
-                out.append({"name": entry.name, "host_path": import_contenedor_a_host(os.path.realpath(entry))})
+        if dest_dir.is_symlink():
+            old_target = os.readlink(dest_dir)
+            dest_dir.unlink()
+            dest_dir.mkdir(parents=True)
+            _link_one_folder(dest_dir, old_target)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return _link_one_folder(dest_dir, src_root)
     except OSError:
-        pass
+        if mission_dir is None or kind is None:
+            raise
+        entry = add_linked_folder(
+            mission_dir,
+            kind,
+            Path(src_root).name or "carpeta",
+            src_root,
+            allowed_roots=_allowed_import_roots(),
+        )
+        return entry["name"]
+
+
+def _imported_folders(
+    dest_dir: Path,
+    *,
+    mission_dir: Path | None = None,
+    kind: str | None = None,
+):
+    """Carpetas fuente ya agregadas a `raw/<kind>/` (symlinks + manifiesto externo)."""
+    if mission_dir is None and kind is None and dest_dir.parent.name == "raw":
+        mission_dir = dest_dir.parent.parent
+        kind = dest_dir.name
+
+    out: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+
+    if dest_dir.is_dir() and not dest_dir.is_symlink():
+        try:
+            for entry in dest_dir.iterdir():
+                if entry.is_symlink():
+                    seen_names.add(entry.name.lower())
+                    out.append({"name": entry.name, "host_path": import_contenedor_a_host(os.path.realpath(entry))})
+        except OSError:
+            pass
+
+    if mission_dir is not None and kind is not None:
+        for item in load_linked_folders(mission_dir, kind, allowed_roots=_allowed_import_roots()):
+            if item["name"].lower() in seen_names:
+                continue
+            seen_names.add(item["name"].lower())
+            out.append({"name": item["name"], "host_path": import_contenedor_a_host(item["path"])})
+
     return sorted(out, key=lambda e: e["name"].lower())
 
 
@@ -661,44 +1074,35 @@ def _read_gcp_vertical_datum(mission_dir: Path) -> str:
     return "unspecified"
 
 
-def _disambiguate_sensor_paths(full_paths: list[Path], root_dir: Path) -> tuple[list[str], Path | None]:
-    """Desambigua colisiones de basename entre subcarpetas (`<prefijo>__<base>`),
-    con la misma regla que `docker/setup-data.sh`, y devuelve el directorio común
-    cuando todos los archivos sin colisión comparten carpeta (para verificar píxeles)."""
-    if not full_paths:
+def _disambiguate_sensor_paths(
+    entries: list[tuple[str, Path]] | list[Path],
+    root_dir: Path | None = None,
+) -> tuple[list[str], Path | None]:
+    """Desambigua colisiones de basename usando `core.sources.disambiguate_virtual_paths`
+    sin llamar a `os.path.relpath` entre unidades Windows."""
+    if not entries:
         return [], None
-    ordered = sorted(full_paths, key=lambda p: str(p))
-    counts = collections.Counter(p.name for p in ordered)
-    used = {b for b, c in counts.items() if c == 1}
-    abs_root = os.path.abspath(str(root_dir))
-    real_root = os.path.realpath(str(root_dir))
-    names: list[str] = []
-    has_collision = False
-    for p in ordered:
-        base = p.name
-        if counts[base] == 1:
-            names.append(base)
+    pairs: list[tuple[str, Path]] = []
+    for item in entries:
+        if isinstance(item, tuple) and len(item) == 2:
+            pairs.append((str(item[0]), Path(item[1])))
         else:
-            has_collision = True
-            parent_abs = os.path.abspath(str(p.parent))
-            rel_dir = os.path.relpath(parent_abs, abs_root)
-            if rel_dir.startswith(".."):
-                rel_dir = os.path.relpath(os.path.realpath(parent_abs), real_root)
-            if rel_dir in ("", ".") or rel_dir.startswith(".."):
-                prefix = "root"
-            else:
-                norm_rel = rel_dir.replace("\\", "/").replace("/", "_")
-                prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", norm_rel).strip("._") or "sub"
-            cand = f"{prefix}__{base}"
-            idx = 2
-            while cand in used:
-                cand = f"{prefix}_{idx}__{base}"
-                idx += 1
-            used.add(cand)
-            names.append(cand)
+            p = Path(item)
+            vrel = p.name
+            if root_dir is not None and is_within_root(p, root_dir):
+                try:
+                    vrel = p.resolve().relative_to(root_dir.resolve()).as_posix()
+                except (OSError, ValueError):
+                    vrel = p.name
+            pairs.append((vrel, p))
+
+    ordered_pairs = sorted(pairs, key=lambda pair: (pair[0].lower(), pair[0]))
+    mapping = disambiguate_virtual_paths(ordered_pairs)
+    names = [mapping[rpath] for _vrel, rpath in ordered_pairs]
+    has_collision = any(mapping[rpath] != rpath.name for _vrel, rpath in ordered_pairs)
     common_dir: Path | None = None
     if not has_collision:
-        parents = {p.parent for p in ordered}
+        parents = {rpath.parent for _vrel, rpath in ordered_pairs}
         if len(parents) == 1:
             common_dir = next(iter(parents))
     return names, common_dir
@@ -707,60 +1111,59 @@ def _disambiguate_sensor_paths(full_paths: list[Path], root_dir: Path) -> tuple[
 def _mission_sensor_files(
     mission_dir: Path, include_ms: bool = True, include_dband: bool = True
 ) -> tuple[dict[str, list[str]], dict[str, Path]]:
-    """Lista los archivos fuente de cada sensor activo de la misión aplicando las
-    mismas reglas de poda y clasificación que `source_filter.py` y `classify_files()`."""
-    rgb_paths: list[Path] = []
-    thermal_paths: list[Path] = []
-    ms_paths: list[Path] = []
-    dband_paths: list[Path] = []
+    """Lista los archivos fuente de cada sensor activo de la misión aplicando
+    `core.sources.iter_source_files` (symlinks + manifiesto externo) y clasificación térmica real."""
+    rgb_pairs: list[tuple[str, Path]] = []
+    thermal_pairs: list[tuple[str, Path]] = []
+    ms_pairs: list[tuple[str, Path]] = []
+    dband_pairs: list[tuple[str, Path]] = []
 
     rt_dir = mission_dir / "raw" / "rgb_thermal"
-    if rt_dir.exists():
+    rt_source = _mission_source_pairs(rt_dir, mission_dir=mission_dir, kind="rgb_thermal")
+    if rt_source:
         check_non_dirp = thermal_sensors.non_dirp_enabled()
-        for p_str in iter_source_files(rt_dir):
-            p = Path(p_str)
+        for vrel, p in rt_source:
             u = p.name.upper()
             stem, dot, _ext = u.rpartition(".")
             if dot and stem.endswith("_MASK"):
                 continue
             if u.endswith(("_T.JPG", "_T.JPEG", "_T.TIF", "_T.TIFF")):
-                thermal_paths.append(p)
+                thermal_pairs.append((vrel, p))
             elif ("_MS_" in u and u.endswith((".TIF", ".TIFF"))) or u.endswith(("_D.JPG", "_D.JPEG")):
                 continue
             elif u.endswith(("_V.JPG", "_V.JPEG", "_W.JPG", "_W.JPEG", "_Z.JPG", "_Z.JPEG")):
-                rgb_paths.append(p)
+                rgb_pairs.append((vrel, p))
             elif u.endswith((".JPG", ".JPEG", ".TIF", ".TIFF")):
-                if check_non_dirp and _is_thermal_cached(p_str):
-                    thermal_paths.append(p)
+                if check_non_dirp and _is_thermal_cached(str(p)):
+                    thermal_pairs.append((vrel, p))
                 else:
-                    rgb_paths.append(p)
+                    rgb_pairs.append((vrel, p))
             elif u.endswith(".PNG"):
-                rgb_paths.append(p)
+                rgb_pairs.append((vrel, p))
 
     ms_dir = mission_dir / "raw" / "multispectral"
-    if include_ms and ms_dir.exists():
-        for p_str in iter_source_files(ms_dir):
-            p = Path(p_str)
+    if include_ms:
+        for vrel, p in _mission_source_pairs(ms_dir, mission_dir=mission_dir, kind="multispectral"):
             u = p.name.upper()
             stem, dot, _ext = u.rpartition(".")
             if dot and stem.endswith("_MASK"):
                 continue
             if "_MS_" in u and u.endswith((".TIF", ".TIFF")):
-                ms_paths.append(p)
+                ms_pairs.append((vrel, p))
             elif include_dband and u.endswith(("_D.JPG", "_D.JPEG")):
-                dband_paths.append(p)
+                dband_pairs.append((vrel, p))
 
     sensor_files: dict[str, list[str]] = {}
     sensor_dirs: dict[str, Path] = {}
-    for sensor, paths, root_dir in (
-        ("rgb", rgb_paths, rt_dir),
-        ("thermal", thermal_paths, rt_dir),
-        ("multispectral", ms_paths, ms_dir),
-        ("dband", dband_paths, ms_dir),
+    for sensor, pairs, root_dir in (
+        ("rgb", rgb_pairs, rt_dir),
+        ("thermal", thermal_pairs, rt_dir),
+        ("multispectral", ms_pairs, ms_dir),
+        ("dband", dband_pairs, ms_dir),
     ):
-        if not paths:
+        if not pairs:
             continue
-        names, common_dir = _disambiguate_sensor_paths(paths, root_dir)
+        names, common_dir = _disambiguate_sensor_paths(pairs, root_dir)
         sensor_files[sensor] = names
         if common_dir is not None:
             sensor_dirs[sensor] = common_dir
@@ -879,7 +1282,7 @@ def index():
     if _INDEX_CACHE["mtime"] != mtime:
         _INDEX_CACHE["html"] = p.read_text(encoding="utf-8")
         _INDEX_CACHE["mtime"] = mtime
-    return _INDEX_CACHE["html"]
+    return _inject_raptor_token_meta(_INDEX_CACHE["html"])
 
 
 def _run_ok_from_disk(mission_dir):
@@ -953,10 +1356,7 @@ def mission_status(mission: str):
     tipo real de archivo), qué reconstrucciones ODM ya existen (para ofrecer
     reusarlas) y en qué quedó la última corrida."""
     safe, mission_dir = _mission_dir(mission)
-    uploads = {
-        k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
-        for k in UPLOAD_KINDS
-    }
+    uploads = {k: _classify_mission_kind(mission_dir, k) for k in UPLOAD_KINDS}
     tiles_ready = (mission_dir / "tiles" / "bounds.json").exists()
     running = bool(_state and not _state.done and _state.mission_name == safe)
     last_run = None
@@ -986,7 +1386,9 @@ def mission_status(mission: str):
         "default_export_dir": (os.path.join(EXPORT_HOST_DIR, safe) if export_disponible() else ""),
         "import_enabled": import_disponible(),
         "import_host_root": IMPORT_HOST_DIR,
-        "imported": {k: _imported_folders(mission_dir / "raw" / k) for k in UPLOAD_KINDS},
+        "imported": {
+            k: _imported_folders(mission_dir / "raw" / k, mission_dir=mission_dir, kind=k) for k in UPLOAD_KINDS
+        },
         "has_tiles": tiles_ready,
         "has_thermal_converted": has_thermal_converted,
         "running": running,
@@ -1127,10 +1529,21 @@ async def upload(mission: str = Form(...), kind: str = Form(...), file: UploadFi
         raise HTTPException(400, f"kind debe ser uno de {UPLOAD_KINDS}")
     if file is None:
         raise HTTPException(400, "falta el archivo")
+
+    raw_name = (file.filename or "").replace("\\", "/")
+    fname = os.path.basename(raw_name).strip()
+    if not fname or fname in (".", "..") or fname.startswith("."):
+        raise HTTPException(400, f"Nombre de archivo no permitido: {file.filename!r}")
+    ext = Path(fname).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            400,
+            f"Extensión de archivo no permitida en /api/upload: {ext or '(sin extensión)'}",
+        )
+
     safe, mission_dir = _mission_dir(mission, create=True)
     dest_dir = mission_dir / "raw" / kind
     dest_dir.mkdir(parents=True, exist_ok=True)
-    fname = os.path.basename(file.filename or "archivo")
     dest = dest_dir / fname
 
     # La escritura a disco va a un hilo de trabajo (run_in_threadpool): con
@@ -1154,24 +1567,21 @@ async def upload(mission: str = Form(...), kind: str = Form(...), file: UploadFi
 @app.get("/api/import/browse")
 def import_browse(path: str = ""):
     """Explorador de carpetas del lado del SERVIDOR para elegir la fuente de
-    import-local() a golpe de clic, sin escribir ninguna ruta a mano.
-
-    No hay otra forma de hacer esto sin subir nada: ningún navegador le da a
-    JS la ruta absoluta real de una carpeta del disco, ni con
-    <input webkitdirectory> ni arrastrándola desde el escritorio — es una
-    restricción de seguridad deliberada del navegador, no algo que dependa
-    de esta implementación. Por eso el picker vive acá: lista lo que ya está
-    montado en IMPORT_MOUNT (./raptor webapp --import DIR), y el navegador
-    solo necesita mostrar nombres y dejar click."""
+    import-local() a golpe de clic, sin escribir ninguna ruta a mano."""
     if not import_disponible():
         raise HTTPException(400, "no hay carpeta de importación montada — arrancá con --import DIR")
-    src = import_host_a_contenedor(path) if path else IMPORT_MOUNT
+    src = import_host_a_contenedor(path)
     if src is None or not os.path.isdir(src):
         raise HTTPException(400, f"«{path}» no existe o está fuera de la carpeta montada.")
 
+    src_res = Path(src).resolve()
+    allowed_roots = _allowed_import_roots() or []
+    is_at_root = any(os.path.normcase(str(src_res)) == os.path.normcase(str(Path(r).resolve())) for r in allowed_roots)
     parent = None
-    if os.path.normpath(src) != IMPORT_MOUNT:
-        parent = import_contenedor_a_host(os.path.dirname(src.rstrip("/")))
+    if not is_at_root and src_res.parent != src_res:
+        parent_cand = str(src_res.parent)
+        if any(is_within_root(parent_cand, r) for r in allowed_roots):
+            parent = import_contenedor_a_host(parent_cand)
 
     entries = []
     try:
@@ -1221,22 +1631,7 @@ def _quick_hint_names(path, max_files=800, max_dirs=60):
 
 @app.post("/api/missions/{mission}/import-local")
 def import_local(mission: str, kind: str = Form(...), host_path: str = Form(...)):
-    """Agrega una carpeta ya presente en el disco del servidor como fuente
-    para `kind`, sin pasar por el navegador — ver el comentario de
-    IMPORT_MOUNT/IMPORT_HOST_DIR más arriba sobre por qué esto existe.
-    host_path es una ruta del HOST (normalmente la devuelve /api/import/browse,
-    no se escribe a mano); se resuelve a la ruta real del contenedor y se
-    valida que caiga DENTRO de la carpeta montada antes de tocar nada.
-
-    raw/<kind>/ es SIEMPRE un directorio real que contiene un symlink por
-    cada carpeta agregada — nunca copia ni un byte, así que elegir varias
-    carpetas (p.ej. dos tarjetas de un mismo vuelo, 100MEDIA/ + 101MEDIA/)
-    solo agrega symlinks nuevos, no reemplaza lo que ya había. Reportado en
-    vivo: una versión anterior de esto copiaba/hardlinkeaba archivo por
-    archivo al reimportar — "¿por qué se duplican, si ya están acá?", con
-    razón (un hardlink sigue siendo una segunda ruta real). _add_import_folder()
-    también migra sola el diseño viejo (raw/<kind> como symlink de tope
-    directo a una única carpeta), si lo encuentra."""
+    """Agrega una carpeta ya presente en el disco local/montado como fuente para `kind`."""
     if kind not in UPLOAD_KINDS:
         raise HTTPException(400, f"kind debe ser uno de {UPLOAD_KINDS}")
     src_root = import_host_a_contenedor(host_path)
@@ -1252,34 +1647,41 @@ def import_local(mission: str, kind: str = Form(...), host_path: str = Form(...)
     safe, mission_dir = _mission_dir(mission, create=True)
     dest_dir = mission_dir / "raw" / kind
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    entry = _add_import_folder(dest_dir, src_root)
+    try:
+        entry = _add_import_folder(dest_dir, src_root, mission_dir=mission_dir, kind=kind)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
-    uploads = classify_files(_listdir_names(dest_dir), base_dir=dest_dir)
+    uploads = _classify_mission_kind(mission_dir, kind)
     return {"ok": True, "mission": safe, "kind": kind, "entry": entry, "uploads": uploads}
 
 
 @app.post("/api/missions/{mission}/import-remove")
 def import_remove(mission: str, kind: str = Form(...), name: str = Form(...)):
-    """Saca UNA carpeta ya agregada (no todo el lote) — para cuando se
-    eligió una de más entre varias, sin tener que vaciar y volver a
-    agregar el resto."""
+    """Saca UNA carpeta ya agregada (symlink o entrada en manifiesto JSON).
+    NUNCA toca ni borra archivos de la carpeta destino original."""
     if kind not in UPLOAD_KINDS:
         raise HTTPException(400, f"kind debe ser uno de {UPLOAD_KINDS}")
     if _state and not _state.done and _state.mission_name == sanitize_mission_name(mission):
         raise HTTPException(409, "no se pueden borrar archivos de una misión que está procesándose")
     _safe, mission_dir = _mission_dir(mission)
     dest_dir = mission_dir / "raw" / kind
-    entry = dest_dir / os.path.basename(name)
-    if not entry.is_symlink():
+    base_name = os.path.basename(name)
+    entry = dest_dir / base_name
+    removed = False
+    if entry.is_symlink():
+        entry.unlink()
+        removed = True
+    if remove_linked_folder(mission_dir, kind, base_name):
+        removed = True
+    if not removed:
         raise HTTPException(404, "esa carpeta no está agregada")
-    entry.unlink()
-    return {"ok": True, "uploads": classify_files(_listdir_names(dest_dir), base_dir=dest_dir)}
+    return {"ok": True, "uploads": _classify_mission_kind(mission_dir, kind)}
 
 
 @app.post("/api/missions/{mission}/clear-uploads")
 def clear_uploads(mission: str, kind: str = Form(...)):
-    """Vaciar un lote ya subido — para cuando se eligió la carpeta equivocada,
-    sin tener que inventar otro nombre de misión."""
+    """Vaciar un lote ya subido o enlazado sin tocar jamás archivos del destino original."""
     if kind not in UPLOAD_KINDS:
         raise HTTPException(400, f"kind debe ser uno de {UPLOAD_KINDS}")
     if _state and not _state.done and _state.mission_name == sanitize_mission_name(mission):
@@ -1287,15 +1689,10 @@ def clear_uploads(mission: str, kind: str = Form(...)):
     _safe, mission_dir = _mission_dir(mission)
     d = mission_dir / "raw" / kind
     if d.is_symlink():
-        # import-local (ver ese endpoint) puede haber dejado esto como un
-        # symlink directo a una carpeta del usuario, no una copia — hay que
-        # sacar SOLO el symlink. shutil.rmtree sobre un symlink de nivel
-        # superior tira OSError a propósito (no sigue el link para borrar
-        # del otro lado), así que ni hace falta el chequeo: unlink() es lo
-        # correcto acá y no toca un solo byte de la carpeta original.
         d.unlink()
     elif d.is_dir():
         shutil.rmtree(d)
+    clear_linked_folders(mission_dir, kind)
     return {"ok": True}
 
 
@@ -1657,7 +2054,8 @@ async def export_mission(
     if errors:
         raise HTTPException(400, " ".join(errors))
 
-    run_env = os.environ.copy()
+    run_env = apply_config_tool_env(native_subprocess_env(os.environ.copy()))
+    run_env.pop("RAPTOR_SESSION_TOKEN", None)
     for k in (
         "EXPORT_DIR",
         "EXPORT_PRODUCTS",
@@ -1672,8 +2070,9 @@ async def export_mission(
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "scripts/export_products.py",
-        cwd="/app",
+        cwd=str(APP_DIR),
         env=run_env,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
@@ -1725,10 +2124,7 @@ def quality_estimate(
     por_sensor = None
     if n_photos is None:
         _safe, mission_dir = _mission_dir(mission)
-        uploads = {
-            k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
-            for k in UPLOAD_KINDS
-        }
+        uploads = {k: _classify_mission_kind(mission_dir, k) for k in UPLOAD_KINDS}
         n_photos = 0
         rgb = th = ms = 0
         if mode != "none":
@@ -1814,10 +2210,7 @@ def validate_mission(
         raise HTTPException(400, str(exc))
 
     _safe, mission_dir = _mission_dir(mission)
-    uploads = {
-        k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
-        for k in UPLOAD_KINDS
-    }
+    uploads = {k: _classify_mission_kind(mission_dir, k) for k in UPLOAD_KINDS}
     norm_mode = normalize_mode(mode)
     errors = _validate(norm_mode, has_multispectral, uploads)
     gcp_path, _meta_path = _gcp_paths(mission_dir)
@@ -1921,10 +2314,7 @@ async def start_mission(
             raise HTTPException(400, str(exc))
 
         safe, mission_dir = _mission_dir(mission, create=True)
-        uploads = {
-            k: classify_files(_listdir_names(mission_dir / "raw" / k), base_dir=mission_dir / "raw" / k)
-            for k in UPLOAD_KINDS
-        }
+        uploads = {k: _classify_mission_kind(mission_dir, k) for k in UPLOAD_KINDS}
         has_rgb = uploads["rgb_thermal"]["rgb"] > 0
         has_thermal = uploads["rgb_thermal"]["thermal"] > 0
         norm_mode = normalize_mode(mode)
@@ -2016,7 +2406,7 @@ async def start_mission(
         source_dir.mkdir(parents=True, exist_ok=True)
         ms_source_dir = mission_dir / "raw" / "multispectral" if has_multispectral else None
 
-        activate_mission(mission_dir)
+        _activate_mission_state(safe, mission_dir)
         progress_file = mission_dir / "progress.ndjson"
         run_obj = PipelineRun(
             mode=norm_mode,
@@ -2070,12 +2460,10 @@ async def events(mission: str):
         has_rgb = getattr(state, "has_rgb", True)
         has_thermal = getattr(state, "has_thermal", True)
         if hasattr(state, "mission_dir") and state.mission_dir:
-            rt_dir = state.mission_dir / "raw" / "rgb_thermal"
-            if rt_dir.exists():
-                c = classify_files(_listdir_names(rt_dir), base_dir=rt_dir)
-                if c["total"] > 0:
-                    has_rgb = c["rgb"] > 0
-                    has_thermal = c["thermal"] > 0
+            c = _classify_mission_kind(state.mission_dir, "rgb_thermal")
+            if c["total"] > 0:
+                has_rgb = c["rgb"] > 0
+                has_thermal = c["thermal"] > 0
         yield (
             "data: "
             + json.dumps(
@@ -2139,39 +2527,70 @@ def cancel_mission(mission: str):
     return {"ok": True}
 
 
+def _is_raptor_mission_dir(mission_dir: Path) -> bool:
+    """Verifica evidencia de que `mission_dir` es una misión Raptor (o carpeta vacía recién creada)."""
+    try:
+        entries = list(mission_dir.iterdir())
+    except OSError:
+        return False
+    if not entries:
+        return True
+    for dname in _MISSION_EVIDENCE_DIRS:
+        if (mission_dir / dname).exists() or (mission_dir / dname).is_symlink():
+            return True
+    for fname in _MISSION_EVIDENCE_FILES:
+        if (mission_dir / fname).is_file():
+            return True
+    return False
+
+
+def _activate_mission_state(safe: str, mission_dir: Path) -> None:
+    """Actualiza la misión activa en memoria y delega a `activate_mission()`."""
+    global _active_mission
+    _active_mission = safe
+    if runtime_mode() == "native":
+        for sub in _MISSION_SUBDIRS:
+            (mission_dir / sub).mkdir(parents=True, exist_ok=True)
+    activate_mission(mission_dir)
+
+
 @app.delete("/api/missions/{mission}")
 def delete_mission(mission: str):
-    """Borra por completo una misión (raw/, processing/, outputs/, tiles/) —
-    para deshacerse de pruebas o corridas fallidas sin salir al shell del
-    contenedor. Bloqueada mientras la misión está procesándose: borrar el
-    directorio debajo de un pipeline corriendo (activate_mission() ya la
-    symlinkeó a processing/outputs/...) lo dejaría escribiendo a la nada.
+    """Borra por completo una misión (raw/, processing/, outputs/, tiles/).
 
-    RENOMBRAR y DESPUÉS borrar, no borrar directo: una misión procesada son
-    decenas de GB en cientos de miles de archivos (48 GB en una real), y
-    rmtree sobre eso tarda minutos. El navegador cortaba la request por
-    timeout, la UI mostraba "no se pudo eliminar" — y el rmtree seguía
-    corriendo del lado del servidor hasta terminar. Resultado: "dice que
-    falló pero igual la elimina", reportado en vivo. El rename es atómico e
-    instantáneo (mismo filesystem), así que la respuesta es inmediata y dice
-    la verdad; el borrado real va después, en segundo plano.
+    Renombra atómicamente a `.borrando_*` y borra en segundo plano. Si el
+    rename falla por bloqueo de archivos (p. ej. Windows), responde HTTP 409.
+    En modo nativo exige evidencia de estructura de misión Raptor antes de
+    tocar el directorio.
     """
+    global _active_mission
     safe = sanitize_mission_name(mission)
     if _state is not None and _state.mission_name == safe and not _state.done:
         raise HTTPException(409, "no se puede eliminar una misión que está procesándose")
     mission_dir = RUNS_ROOT / safe
+    if not is_within_root(mission_dir, RUNS_ROOT):
+        raise HTTPException(400, "ruta de misión inválida")
     if not mission_dir.is_dir():
         raise HTTPException(404, "esa misión no existe")
+    if runtime_mode() == "native" and not _is_raptor_mission_dir(mission_dir):
+        raise HTTPException(
+            400,
+            f"«{safe}» no contiene estructura de misión Raptor (raw/outputs/processing/tiles); borrado cancelado por seguridad.",
+        )
 
-    # Los symlinks de /app/{processing,outputs,...} apuntan a la misión ACTIVA:
-    # si es esta, quedarían colgados apuntando a un directorio que ya no
-    # existe, y el próximo script que escriba ahí falla con un error que no
-    # dice nada. Se limpian antes de borrar.
-    if _state is not None and _state.mission_name == safe:
+    if (_state is not None and _state.mission_name == safe) or _active_mission == safe:
         deactivate_mission()
+    if _active_mission == safe:
+        _active_mission = None
 
     papelera = mission_dir.with_name(f".borrando_{safe}_{int(time.time())}")
-    mission_dir.rename(papelera)
+    try:
+        mission_dir.rename(papelera)
+    except (PermissionError, OSError) as exc:
+        raise HTTPException(
+            409,
+            f"No se pudo eliminar «{safe}» porque un archivo o carpeta está en uso o bloqueado: {exc}",
+        )
     threading.Thread(target=shutil.rmtree, args=(papelera,), kwargs={"ignore_errors": True}, daemon=True).start()
     return {"ok": True}
 
@@ -2337,18 +2756,150 @@ def activate_mission_endpoint(mission: str):
     _refuse_if_other_mission_running(safe)
     if not (mission_dir / "tiles" / "bounds.json").exists():
         raise HTTPException(404, "esta misión todavía no tiene tiles generados")
-    activate_mission(mission_dir)
+    _activate_mission_state(safe, mission_dir)
     return {"ok": True, "mission": safe}
 
 
-# ── Geovisor: activa la misión (symlinks) y redirige a la MISMA página que
-# usa el flujo "en vivo" (?mission=<nombre>) — un solo punto de entrada al
-# geovisor para misión recién arrancada o ya terminada. El geovisor decide
-# solo si hay algo en curso: conecta a /api/missions/<mision>/events y, si el
-# servidor no la tiene activa (404), simplemente no muestra el HUD de
-# progreso. Sirve los estáticos ya existentes de geovisor/ (index.html/
-# app.js/style.css/tiles/outputs) — cero cambios ahí. El guardado del polígono
-# va como endpoint POST aparte porque StaticFiles es de solo lectura. ──
+# ── Endpoints de sistema (salud, ajustes nativos y diagnóstico de motores) ──
+@app.get("/api/system/health")
+def system_health(request: Request):
+    """Comprobación de salud y verificación de identidad de token para Tauri/CLI."""
+    mode = runtime_mode()
+    desktop = os.environ.get("RAPTOR_DESKTOP", "").strip() == "1"
+    provided = (request.headers.get("x-raptor-token") or "").strip()
+    if mode == "native" and provided:
+        if not hmac.compare_digest(provided, _session_token()):
+            raise HTTPException(403, "Invalid X-Raptor-Token")
+        token_valid = True
+    elif mode != "native":
+        token_valid = True
+    else:
+        token_valid = False
+    return {
+        "ok": True,
+        "runtime": mode,
+        "desktop": desktop,
+        "token_valid": token_valid,
+    }
+
+
+def _build_settings_response() -> dict:
+    mode = runtime_mode()
+    cfg = load_config()
+    eff_runs = str(RUNS_ROOT)
+    eff_cache = (cfg.cache_dir or "").strip() or str(default_cache_dir())
+    eff_export = EXPORT_HOST_DIR or (cfg.export_dir or "").strip()
+    if IMPORT_ROOTS:
+        eff_imports = list(IMPORT_ROOTS)
+    elif IMPORT_HOST_DIR:
+        eff_imports = [IMPORT_HOST_DIR]
+    else:
+        eff_imports = list(cfg.import_roots)
+    return {
+        "runtime": mode,
+        "desktop": os.environ.get("RAPTOR_DESKTOP", "").strip() == "1",
+        "editable": mode == "native",
+        "config_path": str(config_file_path()),
+        "config": cfg.to_dict(),
+        "effective": {
+            "runs_dir": eff_runs,
+            "cache_dir": eff_cache,
+            "export_dir": eff_export,
+            "import_roots": eff_imports,
+            "odm_native_path": cfg.odm_native_path,
+            "dji_sdk_dir": cfg.dji_sdk_dir,
+        },
+        "disk_free_bytes": {
+            "runs_dir": check_free_disk_bytes(eff_runs),
+            "cache_dir": check_free_disk_bytes(eff_cache),
+            "export_dir": check_free_disk_bytes(eff_export) if eff_export else None,
+        },
+    }
+
+
+@app.get("/api/system/settings")
+def get_system_settings():
+    """Devuelve configuración actual, modo runtime, rutas efectivas y espacio libre."""
+    return _build_settings_response()
+
+
+@app.put("/api/system/settings")
+def update_system_settings(payload: dict = Body(...)):
+    """Valida y persiste `RaptorConfig` atómicamente (solo en modo nativo; 403 fuera de nativo)."""
+    if runtime_mode() != "native":
+        raise HTTPException(403, "Settings mutation is only available in native desktop/CLI mode")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Se esperaba un objeto JSON de configuración.")
+    unknown_keys = sorted(set(payload.keys()) - _ALLOWED_SETTINGS_KEYS)
+    if unknown_keys:
+        raise HTTPException(400, f"Campos de configuración no permitidos: {', '.join(unknown_keys)}")
+    if _running_mission() is not None:
+        raise HTTPException(409, "No se pueden cambiar las rutas mientras hay una misión en procesamiento.")
+
+    current = load_config()
+    if "import_roots" in payload:
+        raw_imports = payload.get("import_roots")
+        if not isinstance(raw_imports, list):
+            raise HTTPException(400, "Campo 'import_roots' debe ser una lista de rutas.")
+        import_roots = [str(x or "").strip() for x in raw_imports if str(x or "").strip()]
+    else:
+        import_roots = list(current.import_roots)
+
+    def _str_field(key: str, default_val: str, fallback_if_empty: str = "") -> str:
+        if key not in payload:
+            return default_val
+        raw = payload.get(key)
+        if raw is None:
+            return fallback_if_empty
+        val = str(raw).strip()
+        return val or fallback_if_empty
+
+    new_cfg = RaptorConfig(
+        runs_dir=_str_field("runs_dir", current.runs_dir, str(default_runs_dir())),
+        cache_dir=_str_field("cache_dir", current.cache_dir, str(default_cache_dir())),
+        export_dir=_str_field("export_dir", current.export_dir, ""),
+        import_roots=import_roots,
+        odm_native_path=_str_field("odm_native_path", current.odm_native_path, ""),
+        dji_sdk_dir=_str_field("dji_sdk_dir", current.dji_sdk_dir, ""),
+    )
+    try:
+        save_config(new_cfg, app_dir=APP_DIR)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"No se pudo guardar la configuración: {exc}")
+
+    _apply_native_config(new_cfg)
+    return {"ok": True, **_build_settings_response()}
+
+
+@app.get("/api/system/backends")
+def system_backends():
+    """Sondea motores locales (Zenith, DJI Thermal SDK, ODM 3.6.2, GDAL/PDAL/ExifTool) y hardware."""
+    cfg = load_config()
+    zenith_bin = resolve_zenith_bin(APP_DIR)
+    dji_bin, _dji_env = resolve_dji_irp(APP_DIR, custom_sdk_dir=cfg.dji_sdk_dir or None)
+    pdal_bin = resolve_pdal_bin()
+    exiftool_bin = resolve_exiftool_bin()
+    odm_info = probe_odm_native(custom_path=cfg.odm_native_path or None)
+    hw = detect_hardware()
+    return {
+        "runtime": runtime_mode(),
+        "desktop": os.environ.get("RAPTOR_DESKTOP", "").strip() == "1",
+        "zenith": {"available": zenith_bin is not None, "path": str(zenith_bin) if zenith_bin else None},
+        "dji_irp": {"available": dji_bin is not None, "path": str(dji_bin) if dji_bin else None},
+        "gdal": {
+            "available": gdal is not None,
+            "version": gdal.VersionInfo("RELEASE_NAME") if gdal is not None else None,
+        },
+        "pdal": {"available": pdal_bin is not None, "path": pdal_bin},
+        "exiftool": {"available": exiftool_bin is not None, "path": exiftool_bin},
+        "odm": odm_info,
+        "hardware": hw,
+    }
+
+
+# ── Geovisor: activa la misión y redirige a /geovisor/index.html?mission=<nombre> ──
 @app.get("/view/{mission}")
 def view_mission(mission: str):
     safe, mission_dir = _mission_dir(mission)
@@ -2356,27 +2907,185 @@ def view_mission(mission: str):
     running = _running_mission() == safe
     if not running and not (mission_dir / "tiles" / "bounds.json").exists():
         raise HTTPException(404, "esta misión todavía no tiene tiles generados")
-    activate_mission(mission_dir)
+    _activate_mission_state(safe, mission_dir)
     return RedirectResponse(url=f"/geovisor/index.html?mission={safe}")
 
 
+# ── Rutas dinámicas ANTES de los mounts estáticos (M2, M3, O3) ──────────
+_GEOVISOR_INDEX_CACHE: dict[str, object] = {"path": None, "mtime": None, "html": None}
+
+
+def _resolve_subpath_in_base(base: Path, rel_path: str) -> Path:
+    if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "\\")):
+        raise HTTPException(403, "Ruta inválida")
+    try:
+        base_res = base.resolve()
+        target = (base_res / rel_path).resolve()
+    except (OSError, ValueError, RuntimeError):
+        raise HTTPException(403, "Ruta inválida")
+    if not target.is_relative_to(base_res) or target == base_res:
+        raise HTTPException(403, "Acceso fuera del directorio permitido")
+    return target
+
+
+def _serve_geovisor_index() -> HTMLResponse:
+    p = GEOVISOR_DIR / "index.html"
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        raise HTTPException(404, "geovisor/index.html no encontrado")
+    p_str = str(p)
+    if _GEOVISOR_INDEX_CACHE["path"] != p_str or _GEOVISOR_INDEX_CACHE["mtime"] != mtime:
+        _GEOVISOR_INDEX_CACHE["html"] = p.read_text(encoding="utf-8")
+        _GEOVISOR_INDEX_CACHE["mtime"] = mtime
+        _GEOVISOR_INDEX_CACHE["path"] = p_str
+    return HTMLResponse(_inject_raptor_token_meta(str(_GEOVISOR_INDEX_CACHE["html"])))
+
+
+@app.get("/geovisor/", response_class=HTMLResponse)
+def geovisor_index_slash():
+    return _serve_geovisor_index()
+
+
+@app.get("/geovisor/index.html", response_class=HTMLResponse)
+def geovisor_index_html():
+    return _serve_geovisor_index()
+
+
+@app.get("/geovisor/outputs/{path:path}")
+def geovisor_outputs(path: str):
+    if _active_mission:
+        base = RUNS_ROOT / _active_mission / "outputs"
+        target = _resolve_subpath_in_base(base, path)
+        if target.is_file():
+            return FileResponse(str(target))
+        raise HTTPException(404, "Archivo de salida no encontrado")
+
+    fallback = _resolve_subpath_in_base(APP_DIR / "outputs", path)
+    if fallback.is_file():
+        return FileResponse(str(fallback))
+    raise HTTPException(404, "Archivo de salida no encontrado")
+
+
+@app.get("/geovisor/tiles/{path:path}")
+def geovisor_tiles(path: str):
+    if _active_mission:
+        m_base = RUNS_ROOT / _active_mission / "tiles"
+        m_target = _resolve_subpath_in_base(m_base, path)
+        if m_target.is_file():
+            return FileResponse(str(m_target))
+
+    g_base = GEOVISOR_DIR / "tiles"
+    g_target = _resolve_subpath_in_base(g_base, path)
+    if g_target.is_file():
+        return FileResponse(str(g_target))
+    raise HTTPException(404, "Tile no encontrado")
+
+
+@app.get("/static/fonts/{path:path}")
+def static_fonts(path: str):
+    g_target = _resolve_subpath_in_base(GEOVISOR_DIR / "fonts", path)
+    if g_target.is_file():
+        return FileResponse(str(g_target))
+    s_target = _resolve_subpath_in_base(STATIC_DIR / "fonts", path)
+    if s_target.is_file():
+        return FileResponse(str(s_target))
+    raise HTTPException(404, "Fuente no encontrada")
+
+
 app.mount("/geovisor", StaticFiles(directory=str(GEOVISOR_DIR), html=True, follow_symlink=True), name="geovisor")
-# follow_symlink=True: webapp/static/fonts es un symlink a geovisor/fonts
-# (una sola copia de Rubik para las dos UIs) — sin esto Starlette no lo sigue
-# y las fuentes devuelven 404.
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR), follow_symlink=True), name="static")
 
 
-if __name__ == "__main__":
+def _emit_readiness_json(actual_port: int) -> None:
+    """Emite exactamente una línea JSON de arranque a stdout (contrato Tauri lib.rs)."""
+    payload = {
+        "raptor_ready": True,
+        "port": int(actual_port),
+        "token_sha256": hashlib.sha256(_session_token().encode("utf-8")).hexdigest(),
+    }
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def serve_webapp(host: str | None = None, port: int | None = None) -> None:
+    """Arranque unificado compatible con Tauri Desktop (`port=0`), CLI nativo y Docker."""
     import uvicorn
 
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-    print(f"""
-╔══════════════════════════════════════════════════╗
-║  🛰️  UAV photogrammetric pipeline                ║
-║                                                   ║
-║  Open in your browser:                           ║
-║  -> http://localhost:{port}                      ║
-╚══════════════════════════════════════════════════╝
-""")
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    global SESSION_TOKEN
+    env_tok = os.environ.get("RAPTOR_SESSION_TOKEN", "").strip()
+    if env_tok:
+        SESSION_TOKEN = env_tok
+
+    if host is None:
+        env_host = os.environ.get("RAPTOR_HOST", "").strip()
+        host = env_host or ("127.0.0.1" if runtime_mode() == "native" else "0.0.0.0")
+
+    if port is None:
+        env_port = os.environ.get("RAPTOR_PORT", "").strip()
+        port = int(env_port) if env_port else 8080
+
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE") and is_windows():
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, int(port)))
+    sock.listen(128)
+    sock.set_inheritable(False)
+    actual_port = int(sock.getsockname()[1])
+
+    class _ReadyUvicornServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                _emit_readiness_json(actual_port)
+
+    config = uvicorn.Config(app, host=host, port=actual_port, log_level="info")
+    server = _ReadyUvicornServer(config)
+
+    if os.environ.get("RAPTOR_WATCH_STDIN", "").strip() == "1":
+
+        def _watch_stdin() -> None:
+            try:
+                while True:
+                    chunk = sys.stdin.buffer.read(4096)
+                    if not chunk:
+                        break
+            except Exception:
+                pass
+            try:
+                if _state is not None and not _state.done and getattr(_state, "run", None) is not None:
+                    _state.run.kill()
+            except Exception:
+                pass
+            server.should_exit = True
+
+        threading.Thread(target=_watch_stdin, daemon=True).start()
+
+    if os.environ.get("RAPTOR_DESKTOP", "").strip() != "1":
+        display_host = "localhost" if host in ("0.0.0.0", "127.0.0.1") else host
+        print(
+            f"\n"
+            f"╔══════════════════════════════════════════════════╗\n"
+            f"║  RAPTOR UAV photogrammetric pipeline             ║\n"
+            f"║                                                  ║\n"
+            f"║  Open in your browser:                           ║\n"
+            f"║  -> http://{display_host}:{actual_port}          ║\n"
+            f"╚══════════════════════════════════════════════════╝\n",
+            file=sys.stderr,
+        )
+
+    try:
+        asyncio.run(server.serve(sockets=[sock]))
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    cli_port = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    serve_webapp(port=cli_port)

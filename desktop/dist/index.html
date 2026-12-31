@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Raptor · Iniciando</title>
+<style>
+:root {
+  --bg: #0C1412;
+  --bg2: #121D1A;
+  --bg3: #182622;
+  --bd: #23332E;
+  --bd2: #3A4C46;
+  --tx: #E8F0EC;
+  --tx2: #9DB0A9;
+  --tx3: #7E918A;
+  --ac: #2FC4C4;
+  --ac2: #22A3A3;
+  --on-ac: #052626;
+  --err: #FF8B6B;
+  --note-err-bg: #311B14;
+  --note-err-bd: #5E3527;
+  --note-err-tx: #FFB59E;
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--tx);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.55;
+}
+
+body {
+  display: grid;
+  place-items: center;
+  padding: 32px 24px;
+}
+
+main {
+  width: 100%;
+  max-width: 560px;
+  background: var(--bg2);
+  border: 1px solid var(--bd);
+  border-radius: 14px;
+  padding: 28px 30px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 22px;
+}
+
+.brand svg {
+  width: 34px;
+  height: 34px;
+  color: var(--ac);
+  flex-shrink: 0;
+}
+
+.brand h1 {
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.brand .sub {
+  font-size: 0.8rem;
+  color: var(--tx3);
+}
+
+.status-line {
+  font-size: 0.94rem;
+  color: var(--tx2);
+  margin-bottom: 14px;
+}
+
+.bar-track {
+  width: 100%;
+  height: 4px;
+  background: var(--bg3);
+  border-radius: 2px;
+  overflow: hidden;
+  position: relative;
+}
+
+.bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 36%;
+  background: var(--ac);
+  border-radius: 2px;
+  animation: slide 1.4s ease-in-out infinite;
+}
+
+@keyframes slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.hint {
+  margin-top: 14px;
+  font-size: 0.8rem;
+  color: var(--tx3);
+}
+
+#error-panel {
+  display: none;
+  margin-top: 4px;
+}
+
+.error-box {
+  background: var(--note-err-bg);
+  border: 1px solid var(--note-err-bd);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 18px;
+}
+
+.error-box h2 {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--err);
+  margin-bottom: 6px;
+}
+
+.error-box p {
+  font-size: 0.86rem;
+  color: var(--note-err-tx);
+}
+
+.steps {
+  margin-bottom: 18px;
+}
+
+.steps h3 {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--tx);
+  margin-bottom: 8px;
+}
+
+.steps ol {
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.84rem;
+  color: var(--tx2);
+}
+
+code, pre {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+pre {
+  margin-top: 6px;
+  background: var(--bg);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--tx);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+details {
+  margin-bottom: 18px;
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--bg);
+}
+
+summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  color: var(--tx3);
+  user-select: none;
+}
+
+#error-details {
+  margin-top: 8px;
+  border: 0;
+  padding: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  color: var(--tx2);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+button {
+  appearance: none;
+  border: 1px solid var(--ac);
+  background: var(--ac);
+  color: var(--on-ac);
+  font-family: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  padding: 9px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+button:hover {
+  background: var(--ac2);
+  border-color: var(--ac2);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.meta {
+  margin-left: auto;
+  font-size: 0.76rem;
+  color: var(--tx3);
+  font-family: var(--mono);
+}
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round">
+        <path d="M35 38 L18 20"/>
+        <path d="M65 38 L82 20"/>
+        <path d="M35 62 L18 80"/>
+        <path d="M65 62 L82 80"/>
+      </g>
+      <circle cx="18" cy="20" r="13" fill="none" stroke="currentColor" stroke-width="6"/>
+      <circle cx="82" cy="20" r="13" fill="none" stroke="currentColor" stroke-width="6"/>
+      <circle cx="18" cy="80" r="13" fill="none" stroke="currentColor" stroke-width="6"/>
+      <circle cx="82" cy="80" r="13" fill="none" stroke="currentColor" stroke-width="6"/>
+      <rect x="32" y="38" width="36" height="24" rx="7" fill="currentColor"/>
+    </svg>
+    <div>
+      <h1>Raptor</h1>
+      <div class="sub">Centro de misiones fotogramétricas · SIATA</div>
+    </div>
+  </div>
+
+  <section id="loading-panel">
+    <p class="status-line" id="status-text">Iniciando servidor local en 127.0.0.1…</p>
+    <div class="bar-track" role="progressbar" aria-label="Iniciando Raptor">
+      <div class="bar-fill"></div>
+    </div>
+    <p class="hint">Resolviendo entorno Python y verificando el canal seguro de sesión. En la primera ejecución con <code>pixi</code> la preparación del entorno puede tardar hasta 3 minutos.</p>
+  </section>
+
+  <section id="error-panel" aria-live="polite">
+    <div class="error-box">
+      <h2 id="error-title">No se pudo iniciar Raptor</h2>
+      <p id="error-message"></p>
+    </div>
+
+    <div class="steps">
+      <h3>Cómo resolverlo</h3>
+      <ol>
+        <li>
+          <strong>Opción recomendada — Instalar <code>pixi</code>:</strong>
+          <pre>Windows (PowerShell): irm https://pixi.sh/install.ps1 | iex
+Linux / macOS:        curl -fsSL https://pixi.sh/install.sh | sh</pre>
+        </li>
+        <li>
+          <strong>Opción alternativa — Definir <code>RAPTOR_PYTHON</code>:</strong>
+          apunta esta variable de entorno al ejecutable <code>python</code> o <code>python.exe</code> del entorno de Raptor (con GDAL, NumPy y FastAPI instalados).
+        </li>
+      </ol>
+    </div>
+
+    <details id="details-wrap">
+      <summary>Detalles técnicos</summary>
+      <pre id="error-details"></pre>
+    </details>
+
+    <div class="actions">
+      <button id="btn-retry" type="button">Reintentar</button>
+      <span class="meta" id="meta-info"></span>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  const loadingPanel = document.getElementById('loading-panel');
+  const errorPanel = document.getElementById('error-panel');
+  const errorTitle = document.getElementById('error-title');
+  const errorMessage = document.getElementById('error-message');
+  const errorDetails = document.getElementById('error-details');
+  const detailsWrap = document.getElementById('details-wrap');
+  const btnRetry = document.getElementById('btn-retry');
+  const metaInfo = document.getElementById('meta-info');
+
+  function showLoading() {
+    errorPanel.style.display = 'none';
+    loadingPanel.style.display = 'block';
+    btnRetry.disabled = false;
+  }
+
+  function showError(err) {
+    loadingPanel.style.display = 'none';
+    errorPanel.style.display = 'block';
+    btnRetry.disabled = false;
+    errorTitle.textContent = (err && err.title) || 'No se pudo iniciar Raptor';
+    errorMessage.textContent = (err && err.message) || 'Ocurrió un error al lanzar el backend local.';
+    const det = (err && err.details) ? String(err.details).trim() : '';
+    if (det) {
+      errorDetails.textContent = det;
+      detailsWrap.style.display = 'block';
+    } else {
+      detailsWrap.style.display = 'none';
+    }
+  }
+
+  async function init() {
+    const tauri = window.__TAURI__;
+    if (!tauri || !tauri.core || !tauri.event) {
+      return;
+    }
+
+    await tauri.event.listen('raptor-boot-error', (event) => {
+      showError(event.payload);
+    });
+
+    try {
+      const info = await tauri.core.invoke('get_desktop_info');
+      if (info) {
+        metaInfo.textContent = 'v' + info.version + ' · ' + info.os;
+        if (info.boot_error) {
+          showError(info.boot_error);
+        }
+      }
+    } catch (_) {
+      // Ignore transient startup IPC errors.
+    }
+
+    btnRetry.addEventListener('click', async () => {
+      btnRetry.disabled = true;
+      showLoading();
+      try {
+        await tauri.core.invoke('retry_boot');
+      } catch (e) {
+        showError({
+          title: 'No se pudo reintentar el arranque',
+          message: String(e),
+          details: ''
+        });
+      }
+    });
+  }
+
+  window.addEventListener('DOMContentLoaded', init);
+})();
+</script>
+</body>
+</html>

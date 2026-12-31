@@ -8,12 +8,23 @@ import asyncio
 import os
 import re
 import shutil
-import signal
+import sys
 from pathlib import Path
 from typing import Optional
 
-APP_DIR = Path(os.environ.get("RAPTOR_APP_DIR", "/app"))
+from core.config import apply_config_tool_env
+from core.platform_utils import (
+    _posix_descendant_pids,
+    is_windows,
+    kill_process_tree,
+    popen_new_group_kwargs,
+    runtime_mode,
+)
+
+_DEFAULT_APP_DIR = "/app" if Path("/app/geovisor").is_dir() else str(Path(__file__).resolve().parent.parent)
+APP_DIR = Path(os.environ.get("RAPTOR_APP_DIR", _DEFAULT_APP_DIR))
 LINKED_DIRS = ["processing", "outputs", "preprocessing", "data"]
+MISSION_SUBDIRS = ("raw", "processing", "outputs", "preprocessing", "data", "tiles")
 TILES_LINK = APP_DIR / "geovisor" / "tiles"
 
 _LINE_SPLIT = re.compile(r"[\r\n]")
@@ -50,20 +61,35 @@ def _replace_with_symlink(link: Path, target: Path):
 
 
 def activate_mission(mission_dir: Path):
-    """Redirige /app/{processing,outputs,preprocessing,geovisor/tiles} a
-    /app/runs/<mision>/* vía symlinks — así el pipeline (entrypoint.sh,
-    Makefile, todos los scripts) escribe donde siempre sin ningún cambio,
-    y varias misiones pueden coexistir en una sola sesión de contenedor."""
+    """Prepara la misión para ejecución.
+
+    - En modo `native`: solo crea los subdirectorios aislados de la misión
+      (`raw`, `processing`, `outputs`, `preprocessing`, `data`, `tiles`) sin
+      mutar symlinks globales ni borrar directorios en `APP_DIR` (M2, R5).
+    - En modo `docker`: redirige `/app/{processing,outputs,preprocessing,data}`
+      y `/app/geovisor/tiles` a `mission_dir/*` vía symlinks (comportamiento
+      histórico intacto).
+    """
+    mission_path = Path(mission_dir)
+    if runtime_mode() == "native":
+        for sub in MISSION_SUBDIRS:
+            (mission_path / sub).mkdir(parents=True, exist_ok=True)
+        return
+
     for d in LINKED_DIRS:
-        _replace_with_symlink(APP_DIR / d, mission_dir / d)
-    _replace_with_symlink(TILES_LINK, mission_dir / "tiles")
+        _replace_with_symlink(APP_DIR / d, mission_path / d)
+    _replace_with_symlink(TILES_LINK, mission_path / "tiles")
 
 
-def deactivate_mission():
-    """Quita los symlinks de activate_mission(). Se usa al BORRAR la misión
-    activa: sin esto quedan colgados apuntando a un directorio que ya no
-    existe, y el siguiente script que escriba ahí falla con un ENOENT que no
-    explica nada."""
+def deactivate_mission(mission_dir: Optional[Path] = None):
+    """Quita los symlinks de `activate_mission()` en modo Docker.
+
+    En modo `native` es un no-op seguro porque no se crean symlinks globales
+    en `APP_DIR`.
+    """
+    if runtime_mode() == "native":
+        return
+
     for link in [APP_DIR / d for d in LINKED_DIRS] + [TILES_LINK]:
         if link.is_symlink():
             link.unlink()
@@ -117,6 +143,7 @@ class PipelineRun:
         gcp_file: Optional[str] = None,
         gcp_vertical_datum: str = "unspecified",
         gcp_on_insufficient: str = "ask",
+        mission_dir: Optional[Path | str] = None,
     ):
         self.mode = normalize_mode(mode)
         self.source_dir = str(source_dir)
@@ -128,6 +155,16 @@ class PipelineRun:
         self.preset = str(preset if preset is not None else (quality if quality is not None else "cartografico"))
         self.port = port
         self.progress_file = str(progress_file)
+        if mission_dir is not None:
+            self.mission_dir = Path(mission_dir)
+        else:
+            src_p = Path(self.source_dir)
+            if src_p.parent.name == "raw":
+                self.mission_dir = src_p.parent.parent
+            elif self.progress_file and self.progress_file not in ("/dev/null", "NUL", "nul"):
+                self.mission_dir = Path(self.progress_file).resolve().parent
+            else:
+                self.mission_dir = src_p
         # export: dict con las EXPORT_* que entiende docker/entrypoint.sh
         # (ver scripts/export_products.py). None/vacío = no se exporta nada.
         self.export = export or {}
@@ -206,16 +243,47 @@ class PipelineRun:
             env["GCP_FILE"] = str(self.gcp_file)
             env["GCP_VERTICAL_DATUM"] = self.gcp_vertical_datum
             env["GCP_ON_INSUFFICIENT"] = self.gcp_on_insufficient
+
+        if runtime_mode() == "native":
+            env["PYTHONUTF8"] = "1"
+            env["RAPTOR_RUNTIME"] = "native"
+            env["RAPTOR_APP_DIR"] = str(APP_DIR)
+            env["RAPTOR_TILES_DIR"] = str(self.mission_dir / "tiles")
+        apply_config_tool_env(env)
+        env.pop("RAPTOR_SESSION_TOKEN", None)
         return env
 
     async def start(self):
-        Path(self.progress_file).write_text("")
+        pf = Path(self.progress_file)
+        if str(pf) not in ("/dev/null", "NUL", "nul"):
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            pf.write_text("", encoding="utf-8")
+
+        env = self._env()
+        if runtime_mode() == "native":
+            self._proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "core.pipeline",
+                "run",
+                "--mission-dir",
+                str(self.mission_dir),
+                cwd=str(APP_DIR),
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                **popen_new_group_kwargs(),
+            )
+            return
+
         entrypoint = APP_DIR / "docker" / "entrypoint.sh"
         self._proc = await asyncio.create_subprocess_exec(
             str(entrypoint),
             "run",
             cwd=str(APP_DIR),
-            env=self._env(),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -271,43 +339,24 @@ class PipelineRun:
         return self.returncode
 
     def kill(self):
-        """Mata el pipeline COMPLETO, no solo el bash de entrypoint.sh.
-
-        entrypoint.sh es apenas la raíz: ODM (run.py), opensfm y el resto de
-        las herramientas corren como nietos/bisnietos de ese proceso, y
-        alguna (opensfm) arranca su propia sesión nueva — matar solo el
-        `_proc` directo (lo que hacía esto antes) deja a esos hijos
-        huérfanos pero VIVOS, reparentados a PID 1, consumiendo CPU/RAM
-        igual que si nada hubiera pasado (confirmado en vivo: la corrida
-        seguía usando el GPU/CPU entero después de "cancelarla"). Se
-        recorre /proc para juntar TODO el árbol de descendientes antes de
-        matar nada — no depende de grupos de proceso, así que también
-        alcanza a lo que se haya desprendido a su propia sesión."""
+        """Mata el pipeline COMPLETO (proceso raíz y todo su árbol de hijos)."""
         if not self._proc or self._proc.returncode is not None:
             return
-        for pid in reversed(_descendant_pids(self._proc.pid)):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        self._proc.kill()
+        try:
+            kill_process_tree(self._proc.pid)
+        except Exception:
+            pass
+        try:
+            self._proc.kill()
+        except ProcessLookupError:
+            pass
 
 
 def _descendant_pids(pid):
-    """Todos los PIDs descendientes de `pid`, recursivo, vía /proc — no usa
-    grupos de proceso (ver el comentario de kill() sobre por qué no alcanza)."""
-    pids = []
-    frontier = [pid]
-    while frontier:
-        p = frontier.pop()
-        try:
-            with open(f"/proc/{p}/task/{p}/children") as f:
-                children = [int(x) for x in f.read().split()]
-        except OSError:
-            children = []
-        pids.extend(children)
-        frontier.extend(children)
-    return pids
+    """Todos los PIDs descendientes de `pid`, recursivo, vía /proc en Linux."""
+    if is_windows():
+        return []
+    return _posix_descendant_pids(int(pid))
 
 
 def parse_progress_events(path: str, since_pos: int):

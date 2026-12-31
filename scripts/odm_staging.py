@@ -36,6 +36,7 @@ from typing import Optional
 _REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_DIR not in sys.path:
     sys.path.insert(0, _REPO_DIR)
+from core.platform_utils import resolve_exiftool_bin  # noqa: E402
 from core.thermal_sensors import compute_thermal_focal_ratio, predict_odm_camera_id  # noqa: E402
 
 # Precisión asumida cuando una captura puntual no trae fix RTK. Conservador a
@@ -196,16 +197,16 @@ def copiar_y_limpiar_exif(
         return os.path.join(images_dir, f".tmp_{f}")
 
     def _copiar(f):
-        subprocess.run(
-            ["cp", "--reflink=auto", os.path.join(src_dir, f), _tmp_path(f)],
-            check=True,
-        )
+        shutil.copyfile(os.path.join(src_dir, f), _tmp_path(f))
 
     def _limpiar_lote(lote_nombres):
         lote_tmp = [_tmp_path(f) for f in lote_nombres]
+        exiftool_bin = resolve_exiftool_bin() or "exiftool"
         r = subprocess.run(
             [
-                "exiftool",
+                exiftool_bin,
+                "-charset",
+                "filename=UTF8",
                 "-api",
                 "Compact=Shorthand",
                 "-all=",
@@ -221,6 +222,7 @@ def copiar_y_limpiar_exif(
             input="\n".join(lote_tmp),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=max(600, len(lote_nombres) * 6),
         )
         if r.returncode != 0:
@@ -264,9 +266,12 @@ def _leer_gps_lote(rutas):
     # La lista de archivos va por STDIN (`-@ -`), no como argumentos: un vuelo
     # M3M son 4 archivos por captura, así que una misión mediana ya pasa el
     # millar y la línea de comandos tiene un tope duro (ARG_MAX).
+    exiftool_bin = resolve_exiftool_bin() or "exiftool"
     r = subprocess.run(
         [
-            "exiftool",
+            exiftool_bin,
+            "-charset",
+            "filename=UTF8",
             "-j",
             "-n",
             "-GPSLatitude",
@@ -304,6 +309,7 @@ def _leer_gps_lote(rutas):
         input="\n".join(rutas),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=300,
     )
     if r.returncode != 0:
@@ -419,6 +425,11 @@ def run_exiftool_batch(
 
     runner = run_fn if run_fn is not None else subprocess.run
     cmd = list(cmd_prefix)
+    if cmd and cmd[0] == "exiftool":
+        cmd[0] = resolve_exiftool_bin() or "exiftool"
+    if cmd and "-charset" not in cmd:
+        insert_at = 3 if (len(cmd) >= 3 and cmd[1] == "-config") else 1
+        cmd[insert_at:insert_at] = ["-charset", "filename=UTF8"]
     if len(cmd) < 2 or cmd[-2:] != ["-@", "-"]:
         cmd.extend(["-@", "-"])
 
@@ -436,6 +447,7 @@ def run_exiftool_batch(
                     input=stdin_payload,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     timeout=timeout,
                 )
             except FileNotFoundError as exc:
@@ -484,7 +496,8 @@ def read_exif_tags_batch(
 
     runner = run_fn if run_fn is not None else subprocess.run
     tag_flags = [t if t.startswith("-") else f"-{t}" for t in tags]
-    cmd = ["exiftool", "-j", "-n", *tag_flags, "-@", "-"]
+    exiftool_bin = resolve_exiftool_bin() or "exiftool"
+    cmd = [exiftool_bin, "-charset", "filename=UTF8", "-j", "-n", *tag_flags, "-@", "-"]
     csize = max(1, int(chunk_size))
     chunks = [paths[i : i + csize] for i in range(0, len(paths), csize)]
     out: dict[str, dict] = {}
@@ -497,6 +510,7 @@ def read_exif_tags_batch(
                 input="\n".join(chunk),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=timeout,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -519,7 +533,7 @@ def read_exif_tags_batch(
         if not isinstance(entries, list):
             raise RuntimeError(f"exiftool devolvió respuesta JSON inesperada en lote {chunk_idx}/{len(chunks)}")
 
-        abs_to_norm = {os.path.abspath(p): os.path.normpath(p) for p in chunk}
+        abs_to_norm = {os.path.normcase(os.path.abspath(p)): os.path.normpath(p) for p in chunk}
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -529,7 +543,7 @@ def read_exif_tags_batch(
             sf_str = str(sf)
             norm_sf = os.path.normpath(sf_str)
             out[norm_sf] = entry
-            mapped_norm = abs_to_norm.get(os.path.abspath(sf_str))
+            mapped_norm = abs_to_norm.get(os.path.normcase(os.path.abspath(sf_str)))
             if mapped_norm is not None:
                 out[mapped_norm] = entry
 

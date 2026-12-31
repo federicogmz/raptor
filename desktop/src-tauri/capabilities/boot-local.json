@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "boot-local",
+  "description": "Local-only startup retry permission for the bundled boot screen.",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-retry-boot"
+  ]
+}

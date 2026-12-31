@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generar tiles XYZ para geovisor Leaflet: RGB, térmico y hillshade del DSM."""
 
-import os, sys, json, math, subprocess, shutil, tempfile, glob, time, numpy as np
+import importlib.util, os, sys, json, math, subprocess, shutil, tempfile, glob, time, numpy as np
 from osgeo import gdal, osr
 
 gdal.UseExceptions()
@@ -38,7 +38,7 @@ MS_IN = _first(
 THERMAL_IN = "outputs/thermal_orthomosaic.tif"
 INDICES_DIR = "outputs/indices"
 INDEX_NAMES = ["ndvi", "gndvi", "ndre", "msavi2"]
-TILES_DIR = "geovisor/tiles"
+TILES_DIR = os.environ.get("RAPTOR_TILES_DIR") or "geovisor/tiles"
 ZOOM_MIN = 14
 # El zoom MÁXIMO se deriva de la resolución real de cada ráster (ver
 # zoom_range): fijarlo desaprovecha el dato. Con un tope fijo de 20, que a 6°N
@@ -231,8 +231,25 @@ def rango_cacheado(clave, src_ref, calcular):
 THERMAL_CLIP = rango_cacheado("thermal", THERMAL_IN, _thermal_clip_range)
 print(f"Rango de color térmico (percentil 0.5-99.9 del dato real): {THERMAL_CLIP[0]:.1f}-{THERMAL_CLIP[1]:.1f}°C")
 
-if shutil.which("gdal2tiles.py") is None:
-    print("❌ gdal2tiles.py no encontrado en el PATH.")
+
+def _resolve_gdal2tiles_cmd():
+    """Resuelve el comando `gdal2tiles` (O5): `shutil.which("gdal2tiles.py")` primero,
+    luego `gdal2tiles`, y respaldo `[sys.executable, "-m", "osgeo_utils.gdal2tiles"]`."""
+    script = shutil.which("gdal2tiles.py")
+    if script:
+        if sys.platform == "win32" and script.lower().endswith(".py"):
+            return [sys.executable, script]
+        return ["gdal2tiles.py"] if sys.platform != "win32" else [script]
+    exe = shutil.which("gdal2tiles")
+    if exe:
+        return [exe]
+    if importlib.util.find_spec("osgeo_utils.gdal2tiles") is not None:
+        return [sys.executable, "-m", "osgeo_utils.gdal2tiles"]
+    return None
+
+
+if _resolve_gdal2tiles_cmd() is None:
+    print("❌ gdal2tiles.py no encontrado en el PATH ni osgeo_utils.gdal2tiles disponible.")
     sys.exit(1)
 
 
@@ -380,13 +397,16 @@ def generate(src_8bit, out_dir, resampling="average"):
     shutil.rmtree(out_dir, ignore_errors=True)
     os.makedirs(out_dir, exist_ok=True)
     zmax = zoom_range(src_8bit)
-    print(
-        f"  zoom {ZOOM_MIN}-{zmax} (resolución del ráster: "
-        f"{abs(gdal.Open(src_8bit).GetGeoTransform()[1]) * 100:.1f} cm/px)"
-    )
+    _ds_info = gdal.Open(src_8bit)
+    px_cm = abs(_ds_info.GetGeoTransform()[1]) * 100
+    _ds_info = None
+    print(f"  zoom {ZOOM_MIN}-{zmax} (resolución del ráster: {px_cm:.1f} cm/px)")
+    g2t_cmd = _resolve_gdal2tiles_cmd()
+    if g2t_cmd is None:
+        raise RuntimeError("gdal2tiles.py no encontrado en el PATH ni osgeo_utils.gdal2tiles disponible.")
     subprocess.run(
         [
-            "gdal2tiles.py",
+            *g2t_cmd,
             "--xyz",
             "--no-kml",
             "--resampling",
@@ -498,19 +518,26 @@ def make_hillshade(src_dsm, dst_hs):
         ],
         check=True,
     )
-    # Convertir a 8-bit para tiles
+    # Convertir a 8-bit para tiles (cerrar ds antes de drv.Create para evitar WinError 32)
     ds = gdal.Open(dst_hs)
-    arr = ds.GetRasterBand(1).ReadAsArray()
+    band = ds.GetRasterBand(1)
+    arr = band.ReadAsArray()
+    xsize, ysize = ds.RasterXSize, ds.RasterYSize
+    gt, proj = ds.GetGeoTransform(), ds.GetProjection()
+    band = None
+    ds = None
     arr = np.nan_to_num(arr, nan=0)
     arr = np.clip(arr, 0, 255).astype(np.uint8)
     drv = gdal.GetDriverByName("GTiff")
-    out = drv.Create(dst_hs, ds.RasterXSize, ds.RasterYSize, 1, gdal.GDT_Byte, ["COMPRESS=LZW", "TILED=YES"])
-    out.SetGeoTransform(ds.GetGeoTransform())
-    out.SetProjection(ds.GetProjection())
-    out.GetRasterBand(1).WriteArray(arr)
-    out.GetRasterBand(1).SetNoDataValue(0)
+    out = drv.Create(dst_hs, xsize, ysize, 1, gdal.GDT_Byte, ["COMPRESS=LZW", "TILED=YES"])
+    out.SetGeoTransform(gt)
+    out.SetProjection(proj)
+    out_band = out.GetRasterBand(1)
+    out_band.WriteArray(arr)
+    out_band.SetNoDataValue(0)
+    out.FlushCache()
+    out_band = None
     out = None
-    ds = None
     print(f"  Hillshade: {dst_hs} ({os.path.getsize(dst_hs) / (1024 * 1024):.0f} MB)")
 
 

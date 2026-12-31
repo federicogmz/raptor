@@ -23,11 +23,12 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 from typing import Iterable, Optional
 import uuid
+
+from core.platform_utils import is_unc_path, resolve_exiftool_bin
 
 THERMAL_SENSORS_VERSION = "1.0.0"
 
@@ -911,14 +912,16 @@ def _to_finite_float(val) -> Optional[float]:
 
 def _validate_flir_planck_sample(sample_paths: list[str]) -> None:
     """Valida con 1 llamada ``exiftool -j -n`` que existan ``RawThermalImage`` y constantes Planck."""
-    if not sample_paths or not shutil.which("exiftool"):
+    exiftool_bin = resolve_exiftool_bin()
+    if not sample_paths or not exiftool_bin:
         return
     tag_args = [f"-{t}" for t in FLIR_REQUIRED_RADIOMETRIC_TAGS] + ["-RawThermalImage"]
     r = subprocess.run(
-        ["exiftool", "-j", "-n", *tag_args, "-@", "-"],
+        [exiftool_bin, "-charset", "filename=UTF8", "-j", "-n", *tag_args, "-@", "-"],
         input="\n".join(sample_paths),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=60,
     )
     if r.returncode != 0:
@@ -1090,7 +1093,17 @@ def compute_thermal_focal_ratio(
 @lru_cache(maxsize=1)
 def _load_opensfm_sensor_data() -> dict[str, float]:
     merged = dict(_FALLBACK_SENSOR_DATA)
-    for candidate in _OPENSFM_SENSOR_DATA_PATHS:
+    candidates: list[str] = []
+    odm_dir = os.environ.get("RAPTOR_ODM_DIR", "").strip()
+    if odm_dir and not is_unc_path(odm_dir):
+        candidates.extend(
+            [
+                os.path.join(odm_dir, "SuperBuild", "install", "bin", "opensfm", "opensfm", "data", "sensor_data.json"),
+                os.path.join(odm_dir, "SuperBuild", "src", "opensfm", "opensfm", "data", "sensor_data.json"),
+            ]
+        )
+    candidates.extend(_OPENSFM_SENSOR_DATA_PATHS)
+    for candidate in candidates:
         if os.path.isfile(candidate):
             try:
                 with open(candidate, encoding="utf-8") as fh:
@@ -1405,8 +1418,11 @@ def extract_flir_temperature_c(path: str | Path):
     if not os.path.isfile(p_str):
         raise FileNotFoundError(f"No existe la imagen térmica FLIR: {p_str}")
 
+    exiftool_bin = resolve_exiftool_bin() or "exiftool"
     cmd = [
-        "exiftool",
+        exiftool_bin,
+        "-charset",
+        "filename=UTF8",
         "-b",
         "-n",
         "-j",
@@ -1430,7 +1446,7 @@ def extract_flir_temperature_c(path: str | Path):
         "-RelativeHumidity",
         p_str,
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=30)
     if r.returncode != 0:
         raise RuntimeError(f"exiftool falló extrayendo RawThermalImage de {p_str}: {r.stderr.strip()[:240]}")
 

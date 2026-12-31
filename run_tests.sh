@@ -33,6 +33,7 @@ docker run --rm -v "$REPO:/src:ro" --entrypoint bash "$IMAGE" -c '
   set -euo pipefail
   cd /src
   tar --exclude=./venv --exclude=./.git --exclude=./paper --exclude=./runs \
+      --exclude=./desktop/src-tauri/target --exclude=./.pixi \
       --exclude="*/__pycache__" --exclude=./.pytest_cache -cf - . | tar -xf - -C /app
   cd /app
   exec python3 -m pytest -p no:cacheprovider "$@"

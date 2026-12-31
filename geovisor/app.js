@@ -597,13 +597,28 @@ function localizeValue(raw){
 // se le pide al servidor reactivarla, sincrónico, ANTES del fetch de
 // bounds.json de más abajo (si no hay ?mission=, no hay nada que activar:
 // geovisor abierto suelto, se deja como estaba).
+function _raptorToken(){
+  const meta=document.querySelector('meta[name="raptor-token"]');
+  return meta?(meta.getAttribute('content')||'').trim():'';
+}
+
 const urlMission=new URLSearchParams(location.search).get('mission');
 if(urlMission){
   try{
     const act=new XMLHttpRequest();
     act.open('POST',`/api/missions/${encodeURIComponent(urlMission)}/activate`,false);
+    const tok=_raptorToken();
+    if(tok)act.setRequestHeader('X-Raptor-Token',tok);
     act.send(null);
-  }catch(e){}
+    if(act.status>=400){
+      console.error(`[RAPTOR] activate mission failed (HTTP ${act.status}):`,act.responseText);
+      if(act.status===403||act.status===409){
+        window.__RAPTOR_ACTIVATE_ERROR__={status:act.status,detail:act.responseText};
+      }
+    }
+  }catch(e){
+    console.error('[RAPTOR] activate mission error:',e);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -2165,7 +2180,10 @@ function connectLiveMission(mission){
         if(!confirm(t('progress.cancelConfirm')))return;
         cancel.disabled=true;cancel.textContent=t('progress.cancelling');
         try{
-          const r=await fetch(`/api/missions/${encodeURIComponent(mission)}/cancel`,{method:'POST'});
+          const hdrs={};
+          const tok=_raptorToken();
+          if(tok)hdrs['X-Raptor-Token']=tok;
+          const r=await fetch(`/api/missions/${encodeURIComponent(mission)}/cancel`,{method:'POST',headers:hdrs});
           if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.detail||t('progress.cancelFailedGeneric'));}
         }catch(e){
           alert(t('progress.cancelFailedAlert')+e.message);
@@ -3518,9 +3536,12 @@ async function saveDrawPolygon(){
   const mission=urlParams.get('mission')||'';
 
   try{
+    const hdrs={'Content-Type':'application/json'};
+    const tok=_raptorToken();
+    if(tok)hdrs['X-Raptor-Token']=tok;
     const res=await fetch(`/api/missions/${mission}/save-area`,{
       method:'POST',
-      headers:{'Content-Type':'application/json'},
+      headers:hdrs,
       body:JSON.stringify({geojson})
     });
 

@@ -65,11 +65,14 @@ def iter_source_files(src_root):
         return []
     resultados = []
     visitados = set()
-    root_real = os.path.realpath(src_str)
+    root_real = os.path.normcase(os.path.realpath(src_str))
     for curr_root, dirs, files in os.walk(src_str, followlinks=True):
         try:
             st = os.stat(curr_root)
-            clave = (st.st_dev, st.st_ino)
+            if st.st_ino != 0:
+                clave = ("ino", st.st_dev, st.st_ino)
+            else:
+                clave = ("path", os.path.normcase(os.path.realpath(curr_root)))
             if clave in visitados:
                 dirs[:] = []
                 continue
@@ -78,7 +81,7 @@ def iter_source_files(src_root):
             dirs[:] = []
             continue
 
-        en_raiz = os.path.realpath(curr_root) == root_real
+        en_raiz = os.path.normcase(os.path.realpath(curr_root)) == root_real
         filtrados = []
         for d in sorted(dirs):
             ruta_d = os.path.join(curr_root, d)

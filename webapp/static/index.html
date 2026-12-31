@@ -123,7 +123,29 @@ header .sub{font-size:.72rem;color:var(--tx3);margin-top:1px}
   transition:background .15s,color .15s,border-color .15s,transform .1s}
 #btn-back:hover,#btn-theme:hover,#btn-lang:hover{background:var(--bg3);border-color:var(--bd2);color:var(--tx)}
 #btn-back:active,#btn-theme:active,#btn-lang:active{transform:scale(.94)}
+#btn-settings{height:36px;padding:0 11px;border-radius:var(--r-sm);background:transparent;
+  border:1px solid var(--bd);color:var(--tx2);cursor:pointer;
+  display:inline-flex;align-items:center;gap:6px;flex-shrink:0;font-family:inherit;
+  font-size:.76rem;font-weight:600;
+  transition:background .15s,color .15s,border-color .15s,transform .1s}
+#btn-settings:hover{background:var(--bg3);border-color:var(--bd2);color:var(--tx)}
+#btn-settings:active{transform:scale(.96)}
 #btn-lang{font-size:.72rem;font-weight:700;letter-spacing:.02em}
+/* Modal de Ajustes (modo nativo) */
+.st-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:8px}
+.st-card{background:var(--bg3);border:1px solid var(--bd);border-radius:var(--r-md);padding:11px 13px;font-size:.79rem}
+.st-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:700}
+.st-card-meta{font-size:.72rem;color:var(--tx2);margin-top:5px;word-break:break-all;line-height:1.45}
+.st-field{margin-top:14px}
+.st-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
+.st-field-head label{font-size:.76rem;font-weight:700;color:var(--tx2)}
+.st-free{font-size:.71rem;color:var(--tx3);font-variant-numeric:tabular-nums}
+.st-input-row{display:flex;gap:8px;align-items:center}
+.st-input-row .in{flex:1;min-width:0;padding:8px 11px;font-size:.83rem}
+.st-roots{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.st-root-item{display:flex;align-items:center;gap:8px;background:var(--bg3);border:1px solid var(--bd);
+  border-radius:var(--r-sm);padding:6px 10px;font-size:.78rem}
+.st-root-item span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx2)}
 /* Tema: los dos iconos viven en el botón, CSS decide cuál se ve */
 #theme-ic{display:grid;place-items:center;width:18px;height:18px;color:inherit}
 #theme-ic .ic-moon{display:none}
@@ -559,6 +581,7 @@ select.in{cursor:pointer}
     <symbol id="i-mountain" viewBox="0 0 24 24"><path d="m8 3 4 8 5-5 5 15H2L8 3z"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
     <symbol id="i-zap" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
   </defs>
 </svg>
 
@@ -583,6 +606,11 @@ select.in{cursor:pointer}
     <div class="sub" data-i18n="header.sub">UAV photogrammetric processing, from a quick look to full detail · RGB / thermal / multispectral</div>
   </div>
   <span style="flex:1"></span>
+  <button id="btn-settings" class="hidden" onclick="openSettingsModal()" title="Settings" aria-label="Settings"
+          data-i18n-title="settings.title" data-i18n-aria-label="settings.title">
+    <svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg>
+    <span data-i18n="settings.btn">Settings</span>
+  </button>
   <button id="btn-theme" onclick="toggleTheme()" title="Switch between light and dark mode" aria-label="Switch theme"
           data-i18n-title="theme.title" data-i18n-aria-label="theme.aria">
     <span id="theme-ic">
@@ -1133,7 +1161,147 @@ select.in{cursor:pointer}
   </div>
 </div>
 
+<!-- Modal de Ajustes (solo modo nativo: motores locales, hardware y rutas) -->
+<div class="picker-overlay" id="settings-overlay" onclick="if(event.target===this)closeSettingsModal()">
+  <div class="picker" role="dialog" aria-modal="true" aria-labelledby="st-modal-title" style="max-width:680px">
+    <div class="picker-head">
+      <span class="pt" id="st-modal-title">
+        <svg class="ic" style="color:var(--ac)" aria-hidden="true"><use href="#i-settings"/></svg>
+        <span data-i18n="settings.title">Settings</span>
+      </span>
+      <button type="button" class="btn sm ghost" onclick="refreshSettingsModal()" title="Refresh" data-i18n-title="settings.refresh">
+        <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+      </button>
+      <button type="button" class="x" onclick="closeSettingsModal()" title="Close" data-i18n-title="btn.close" aria-label="Close">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="picker-list" style="padding:18px 20px">
+      <div class="section-label" data-i18n="settings.engines.title">Processing engines &amp; hardware</div>
+      <div class="st-grid" id="st-backends"></div>
+      <div id="st-odm-banner" class="note info hidden" style="margin-top:12px">
+        <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg></span>
+        <div>
+          <div style="font-weight:700" data-i18n="settings.odm.missingTitle">OpenDroneMap 3.6.2 (3D) not installed yet</div>
+          <div style="margin-top:4px" data-i18n="settings.odm.missingDesc">Install ODM 3.6.2 on a secondary drive with plenty of free space (e.g. D:\ODM) to enable full 3D SfM and multispectral reconstruction.</div>
+          <div style="margin-top:8px">
+            <a id="st-odm-dl" class="btn sm primary" href="https://github.com/OpenDroneMap/ODM/releases/download/v3.6.2/ODM_Setup_3.6.2.exe" target="_blank" rel="noopener noreferrer" style="text-decoration:none">
+              <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>
+              <span data-i18n="settings.odm.downloadBtn">Download ODM_Setup_3.6.2.exe</span>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-label" style="margin-top:22px" data-i18n="settings.paths.title">Local folders &amp; tool paths</div>
+      <div id="st-readonly-note" class="note warn hidden" style="margin-top:0;margin-bottom:12px">
+        <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg></span>
+        <div data-i18n="settings.readonlyNote">Settings editing is only available in native desktop/CLI mode.</div>
+      </div>
+
+      <div class="st-field">
+        <div class="st-field-head">
+          <label for="st-runs-dir" data-i18n="settings.field.runs">Missions folder (runs_dir)</label>
+          <span class="st-free" id="st-free-runs"></span>
+        </div>
+        <div class="st-input-row">
+          <input type="text" class="in" id="st-runs-dir" autocomplete="off">
+          <button type="button" class="btn sm st-pick-btn hidden" onclick="pickSettingsDir('st-runs-dir')" data-i18n="settings.browse">Browse…</button>
+        </div>
+      </div>
+
+      <div class="st-field">
+        <div class="st-field-head">
+          <label for="st-cache-dir" data-i18n="settings.field.cache">Cache &amp; temp folder (cache_dir)</label>
+          <span class="st-free" id="st-free-cache"></span>
+        </div>
+        <div class="st-input-row">
+          <input type="text" class="in" id="st-cache-dir" autocomplete="off">
+          <button type="button" class="btn sm st-pick-btn hidden" onclick="pickSettingsDir('st-cache-dir')" data-i18n="settings.browse">Browse…</button>
+        </div>
+      </div>
+
+      <div class="st-field">
+        <div class="st-field-head">
+          <label for="st-export-dir" data-i18n="settings.field.export">Deliveries / export folder (export_dir)</label>
+          <span class="st-free" id="st-free-export"></span>
+        </div>
+        <div class="st-input-row">
+          <input type="text" class="in" id="st-export-dir" autocomplete="off" placeholder="Optional">
+          <button type="button" class="btn sm st-pick-btn hidden" onclick="pickSettingsDir('st-export-dir')" data-i18n="settings.browse">Browse…</button>
+        </div>
+      </div>
+
+      <div class="st-field">
+        <div class="st-field-head">
+          <label for="st-import-add" data-i18n="settings.field.imports">Local photo import folders (import_roots)</label>
+        </div>
+        <div class="st-input-row">
+          <input type="text" class="in" id="st-import-add" autocomplete="off" placeholder="/path/to/flights" data-i18n-placeholder="settings.field.importsPlaceholder">
+          <button type="button" class="btn sm st-pick-btn hidden" onclick="pickImportRootDir()" data-i18n="settings.browse">Browse…</button>
+          <button type="button" class="btn sm" onclick="addImportRootFromInput()" data-i18n="settings.add">Add</button>
+        </div>
+        <div class="st-roots" id="st-import-roots-list"></div>
+      </div>
+
+      <div class="st-field">
+        <div class="st-field-head">
+          <label for="st-odm-path" data-i18n="settings.field.odm">ODM 3.6.2 install folder (odm_native_path)</label>
+        </div>
+        <div class="st-input-row">
+          <input type="text" class="in" id="st-odm-path" autocomplete="off" placeholder="e.g. D:\ODM">
+          <button type="button" class="btn sm st-pick-btn hidden" onclick="pickSettingsDir('st-odm-path')" data-i18n="settings.browse">Browse…</button>
+        </div>
+      </div>
+
+      <div class="st-field">
+        <div class="st-field-head">
+          <label for="st-dji-sdk" data-i18n="settings.field.djiSdk">DJI Thermal SDK folder (dji_sdk_dir)</label>
+        </div>
+        <div class="st-input-row">
+          <input type="text" class="in" id="st-dji-sdk" autocomplete="off" placeholder="Optional">
+          <button type="button" class="btn sm st-pick-btn hidden" onclick="pickSettingsDir('st-dji-sdk')" data-i18n="settings.browse">Browse…</button>
+        </div>
+      </div>
+
+      <div id="st-msg" class="note hidden" style="margin-top:14px" role="status" aria-live="polite">
+        <span class="ni"><svg class="ic" aria-hidden="true"><use href="#i-info"/></svg></span>
+        <div id="st-msg-t"></div>
+      </div>
+    </div>
+    <div class="picker-foot">
+      <span class="sel-count" id="st-status"></span>
+      <div style="display:flex;gap:8px">
+        <button type="button" class="btn sm primary" id="st-save" onclick="saveSettingsModal()" data-i18n="settings.save">Save changes</button>
+        <button type="button" class="btn sm" onclick="closeSettingsModal()" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
+
+// ── Token de sesión nativo (O3): adjunta X-Raptor-Token automáticamente a todo fetch mutante ──
+function _raptorToken(){
+  const m = document.querySelector('meta[name="raptor-token"]');
+  return m ? (m.getAttribute('content') || '').trim() : '';
+}
+(function wrapMutatingFetch(){
+  if(!window.fetch || window.__raptorFetchWrapped) return;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function(input, init){
+    const opts = init ? {...init} : {};
+    const method = (opts.method || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
+    const tok = _raptorToken();
+    if(tok && ['POST','PUT','DELETE','PATCH'].includes(method)){
+      const headers = new Headers(opts.headers || (input && typeof input === 'object' && input.headers) || undefined);
+      if(!headers.has('X-Raptor-Token')) headers.set('X-Raptor-Token', tok);
+      opts.headers = headers;
+    }
+    return origFetch(input, opts);
+  };
+  window.__raptorFetchWrapped = true;
+})();
 
 // ═══════════════════════════════════════════════════════════════════
 // Estado
@@ -1525,6 +1693,32 @@ const I18N = {
     'time.yesterday': 'yesterday',
     'time.dAgo': '{n} d ago',
     'doc.title': 'Raptor · Mission center',
+    'settings.btn': 'Settings',
+    'settings.title': 'Settings',
+    'settings.refresh': 'Refresh diagnostics',
+    'settings.engines.title': 'Processing engines & hardware',
+    'settings.paths.title': 'Local folders & tool paths',
+    'settings.readonlyNote': 'Settings editing is only available in native desktop/CLI mode.',
+    'settings.field.runs': 'Missions folder (runs_dir)',
+    'settings.field.cache': 'Cache & temp folder (cache_dir)',
+    'settings.field.export': 'Deliveries / export folder (export_dir)',
+    'settings.field.imports': 'Local photo import folders (import_roots)',
+    'settings.field.importsPlaceholder': '/path/to/flights',
+    'settings.field.odm': 'ODM 3.6.2 install folder (odm_native_path)',
+    'settings.field.djiSdk': 'DJI Thermal SDK folder (dji_sdk_dir)',
+    'settings.browse': 'Browse…',
+    'settings.add': 'Add',
+    'settings.save': 'Save changes',
+    'settings.saving': 'Saving…',
+    'settings.saved': 'Settings saved and applied.',
+    'settings.saveError': 'Could not save settings.',
+    'settings.ok': 'Ready',
+    'settings.missing': 'Not found',
+    'settings.freeDisk': '{gb} GB free',
+    'settings.odm.missingTitle': 'OpenDroneMap 3.6.2 (3D) not installed yet',
+    'settings.odm.missingDesc': 'Install ODM 3.6.2 on a secondary drive with plenty of free space (e.g. D:\\ODM) to enable full 3D SfM and multispectral reconstruction.',
+    'settings.odm.downloadBtn': 'Download ODM_Setup_3.6.2.exe',
+    'settings.noImportRoots': 'No local import folders configured yet.',
   },
   es: {
     'skip.link': 'Saltar al contenido',
@@ -1795,6 +1989,32 @@ const I18N = {
     'time.yesterday': 'ayer',
     'time.dAgo': 'hace {n} d',
     'doc.title': 'Raptor · Centro de misiones',
+    'settings.btn': 'Ajustes',
+    'settings.title': 'Ajustes',
+    'settings.refresh': 'Actualizar diagnóstico',
+    'settings.engines.title': 'Motores de procesamiento y hardware',
+    'settings.paths.title': 'Carpetas locales y rutas de motores',
+    'settings.readonlyNote': 'La edición de ajustes solo está disponible en modo escritorio/CLI nativo.',
+    'settings.field.runs': 'Carpeta de misiones (runs_dir)',
+    'settings.field.cache': 'Carpeta de caché y temporales (cache_dir)',
+    'settings.field.export': 'Carpeta de entregas / exportación (export_dir)',
+    'settings.field.imports': 'Carpetas locales de importación (import_roots)',
+    'settings.field.importsPlaceholder': '/ruta/a/vuelos',
+    'settings.field.odm': 'Carpeta de instalación ODM 3.6.2 (odm_native_path)',
+    'settings.field.djiSdk': 'Carpeta del DJI Thermal SDK (dji_sdk_dir)',
+    'settings.browse': 'Elegir…',
+    'settings.add': 'Agregar',
+    'settings.save': 'Guardar cambios',
+    'settings.saving': 'Guardando…',
+    'settings.saved': 'Ajustes guardados y aplicados.',
+    'settings.saveError': 'No se pudieron guardar los ajustes.',
+    'settings.ok': 'Listo',
+    'settings.missing': 'No encontrado',
+    'settings.freeDisk': '{gb} GB libres',
+    'settings.odm.missingTitle': 'OpenDroneMap 3.6.2 (3D) aún no está instalado',
+    'settings.odm.missingDesc': 'Instala ODM 3.6.2 en un disco secundario con espacio libre (p. ej. D:\\ODM) para habilitar reconstrucción 3D SfM y multiespectral.',
+    'settings.odm.downloadBtn': 'Descargar ODM_Setup_3.6.2.exe',
+    'settings.noImportRoots': 'Aún no hay carpetas locales de importación configuradas.',
   },
 };
 let LANG = 'en';
@@ -2090,7 +2310,8 @@ function closeConfirm(){
 // carpetas — mismo comportamiento que daba el confirm() nativo de gratis.
 document.addEventListener('keydown', e=>{
   if(e.key !== 'Escape') return;
-  if($('gcp-decision-overlay') && $('gcp-decision-overlay').classList.contains('open')) closeGcpDecision();
+  if($('settings-overlay') && $('settings-overlay').classList.contains('open')) closeSettingsModal();
+  else if($('gcp-decision-overlay') && $('gcp-decision-overlay').classList.contains('open')) closeGcpDecision();
   else if($('confirm-overlay').classList.contains('open')) closeConfirm();
   else if($('export-overlay') && $('export-overlay').classList.contains('open')) closeExportModal();
   else if($('picker-overlay').classList.contains('open')) closeFolderPicker();
@@ -3300,6 +3521,241 @@ async function uploadAndStart(gcpDecisionOverride = null, skipUpload = false){
     btn.disabled = false;
   }
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// Modal de Ajustes (modo nativo: diagnóstico de motores + configuración)
+// ═══════════════════════════════════════════════════════════════════
+let stImportRoots = [];
+let stEditable = false;
+
+function _hasTauriInvoke(){
+  return !!(window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function');
+}
+
+async function pickNativeDirectory(title, defaultPath){
+  if(!_hasTauriInvoke()) return null;
+  try{
+    return await window.__TAURI__.core.invoke('pick_directory', {
+      title: title || null,
+      defaultPath: (defaultPath || '').trim() || null,
+    });
+  }catch(e){
+    return null;
+  }
+}
+
+function _fmtFreeGb(bytes){
+  if(typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  return t('settings.freeDisk', {gb: (bytes / (1024 ** 3)).toFixed(1)});
+}
+
+function _setSettingsMsg(kind, text){
+  const box = $('st-msg'), txt = $('st-msg-t');
+  if(!box || !txt) return;
+  box.classList.remove('hidden','ok','err','info','warn');
+  if(!text){ box.classList.add('hidden'); txt.textContent = ''; return; }
+  box.classList.add(kind || 'info');
+  txt.textContent = text;
+}
+
+function renderSettingsImportRoots(){
+  const list = $('st-import-roots-list');
+  if(!list) return;
+  if(!stImportRoots.length){
+    list.innerHTML = `<div class="hint" style="margin-top:2px">${esc(t('settings.noImportRoots'))}</div>`;
+    return;
+  }
+  list.innerHTML = stImportRoots.map((p, idx)=>`<div class="st-root-item">
+    <svg class="ic" style="color:var(--ac)" aria-hidden="true"><use href="#i-folder"/></svg>
+    <span title="${esc(p)}">${esc(p)}</span>
+    ${stEditable ? `<button type="button" class="x" onclick="removeSettingsImportRoot(${idx})" title="${esc(t('picker.removeFolder'))}" aria-label="${esc(t('picker.removeFolder'))}"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>` : ''}
+  </div>`).join('');
+}
+
+function removeSettingsImportRoot(idx){
+  if(!stEditable) return;
+  stImportRoots.splice(idx, 1);
+  renderSettingsImportRoots();
+}
+
+function addImportRootFromInput(){
+  if(!stEditable) return;
+  const inp = $('st-import-add');
+  const val = (inp && inp.value || '').trim();
+  if(!val) return;
+  if(!stImportRoots.includes(val)) stImportRoots.push(val);
+  inp.value = '';
+  renderSettingsImportRoots();
+}
+
+async function pickSettingsDir(inputId){
+  const inp = $(inputId);
+  const picked = await pickNativeDirectory(t('settings.title'), inp ? inp.value : '');
+  if(picked && inp) inp.value = picked;
+}
+
+async function pickImportRootDir(){
+  const inp = $('st-import-add');
+  const picked = await pickNativeDirectory(t('settings.field.imports'), inp ? inp.value : '');
+  if(picked){
+    if(!stImportRoots.includes(picked)) stImportRoots.push(picked);
+    if(inp) inp.value = '';
+    renderSettingsImportRoots();
+  }
+}
+
+function renderSettingsBackends(b){
+  const grid = $('st-backends');
+  if(!grid || !b) return;
+  const pill = ok => `<span class="badge ${ok ? 'ok' : 'fail'}">${esc(t(ok ? 'settings.ok' : 'settings.missing'))}</span>`;
+  const hw = b.hardware || {};
+  const odm = b.odm || {};
+  const ramGb = hw.mem_available_mb ? (hw.mem_available_mb / 1024).toFixed(1) + ' GB' : '—';
+  const gpuTxt = hw.gpu ? `${hw.gpu_name || 'NVIDIA'}${hw.vram_mb ? ' (' + Math.round(hw.vram_mb / 1024) + ' GB)' : ''}` : 'CPU only';
+  const toolsList = [
+    `GDAL: ${b.gdal && b.gdal.available ? (b.gdal.version || 'OK') : '—'}`,
+    `PDAL: ${b.pdal && b.pdal.available ? 'OK' : '—'}`,
+    `ExifTool: ${b.exiftool && b.exiftool.available ? 'OK' : '—'}`,
+  ].join(' · ');
+
+  grid.innerHTML = [
+    `<div class="st-card">
+      <div class="st-card-head"><span>Zenith 2.5D</span>${pill(!!(b.zenith && b.zenith.available))}</div>
+      <div class="st-card-meta">${esc((b.zenith && b.zenith.path) || '—')}</div>
+    </div>`,
+    `<div class="st-card">
+      <div class="st-card-head"><span>DJI Thermal SDK</span>${pill(!!(b.dji_irp && b.dji_irp.available))}</div>
+      <div class="st-card-meta">${esc((b.dji_irp && b.dji_irp.path) || '—')}</div>
+    </div>`,
+    `<div class="st-card">
+      <div class="st-card-head"><span>ODM 3.6.2 (3D)</span>${pill(!!odm.available)}</div>
+      <div class="st-card-meta">${esc(odm.path || '—')}${odm.version ? ' · v' + esc(odm.version) : ''}${odm.cuda_available ? ' · CUDA' : ''}</div>
+    </div>`,
+    `<div class="st-card">
+      <div class="st-card-head"><span>GDAL / PDAL / ExifTool</span>${pill(!!(b.gdal && b.gdal.available))}</div>
+      <div class="st-card-meta">${esc(toolsList)}</div>
+    </div>`,
+    `<div class="st-card">
+      <div class="st-card-head"><span>Hardware</span><span class="badge gcp">${esc(hw.cores || '?')} CPU</span></div>
+      <div class="st-card-meta">RAM: ${esc(ramGb)} · GPU: ${esc(gpuTxt)}</div>
+    </div>`,
+  ].join('');
+
+  const banner = $('st-odm-banner');
+  const dlLink = $('st-odm-dl');
+  if(banner){
+    banner.classList.toggle('hidden', !!odm.available);
+    if(dlLink && odm.download_url){
+      dlLink.href = odm.download_url;
+    }
+  }
+}
+
+async function refreshSettingsModal(){
+  _setSettingsMsg('', '');
+  $('st-status').textContent = t('loading');
+  try{
+    const [setRes, bRes] = await Promise.all([
+      fetch('/api/system/settings', {cache:'no-store'}),
+      fetch('/api/system/backends', {cache:'no-store'}),
+    ]);
+    const s = await setRes.json();
+    const b = await bRes.json();
+    stEditable = !!s.editable;
+    const eff = s.effective || s.config || {};
+    $('st-runs-dir').value = eff.runs_dir || '';
+    $('st-cache-dir').value = eff.cache_dir || '';
+    $('st-export-dir').value = eff.export_dir || '';
+    $('st-odm-path').value = eff.odm_native_path || '';
+    $('st-dji-sdk').value = eff.dji_sdk_dir || '';
+    stImportRoots = Array.isArray(eff.import_roots) ? [...eff.import_roots] : [];
+    renderSettingsImportRoots();
+
+    const free = s.disk_free_bytes || {};
+    $('st-free-runs').textContent = _fmtFreeGb(free.runs_dir);
+    $('st-free-cache').textContent = _fmtFreeGb(free.cache_dir);
+    $('st-free-export').textContent = _fmtFreeGb(free.export_dir);
+
+    $('st-readonly-note').classList.toggle('hidden', stEditable);
+    ['st-runs-dir','st-cache-dir','st-export-dir','st-import-add','st-odm-path','st-dji-sdk'].forEach(id=>{
+      const el = $(id); if(el) el.disabled = !stEditable;
+    });
+    $('st-save').disabled = !stEditable;
+    const showPicker = stEditable && _hasTauriInvoke();
+    document.querySelectorAll('#settings-overlay .st-pick-btn').forEach(btn=>{
+      btn.classList.toggle('hidden', !showPicker);
+    });
+
+    renderSettingsBackends(b);
+    $('st-status').textContent = '';
+  }catch(e){
+    $('st-status').textContent = '';
+    _setSettingsMsg('err', e.message || t('settings.saveError'));
+  }
+}
+
+async function openSettingsModal(){
+  $('settings-overlay').classList.add('open');
+  await refreshSettingsModal();
+}
+
+function closeSettingsModal(){
+  $('settings-overlay').classList.remove('open');
+}
+
+async function saveSettingsModal(){
+  if(!stEditable) return;
+  const pendingImport = ($('st-import-add').value || '').trim();
+  if(pendingImport && !stImportRoots.includes(pendingImport)){
+    stImportRoots.push(pendingImport);
+    $('st-import-add').value = '';
+    renderSettingsImportRoots();
+  }
+  const btn = $('st-save');
+  btn.disabled = true;
+  $('st-status').textContent = t('settings.saving');
+  _setSettingsMsg('', '');
+  try{
+    const payload = {
+      runs_dir: $('st-runs-dir').value.trim(),
+      cache_dir: $('st-cache-dir').value.trim(),
+      export_dir: $('st-export-dir').value.trim(),
+      import_roots: stImportRoots,
+      odm_native_path: $('st-odm-path').value.trim(),
+      dji_sdk_dir: $('st-dji-sdk').value.trim(),
+    };
+    const r = await fetch('/api/system/settings', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(d.detail || t('settings.saveError'));
+    _setSettingsMsg('ok', t('settings.saved'));
+    $('st-status').textContent = '';
+    await refreshSettingsModal();
+    _setSettingsMsg('ok', t('settings.saved'));
+    if(currentView === 'v-landing') loadMissions();
+    else if(currentView === 'v-setup'){ await loadStatus($('mname').value.trim()); refreshUI(); }
+  }catch(e){
+    $('st-status').textContent = '';
+    _setSettingsMsg('err', e.message || t('settings.saveError'));
+  }finally{
+    btn.disabled = !stEditable;
+  }
+}
+
+(async function initNativeSettingsButton(){
+  try{
+    const r = await fetch('/api/system/settings', {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    const btn = $('btn-settings');
+    if(btn && (d.runtime === 'native' || d.editable)){
+      btn.classList.remove('hidden');
+    }
+  }catch(_){}
+})();
 
 // Entrada directa a "agregar multiespectral" desde el geovisor: una misión
 // sin datos MS no puede mostrar índices de vegetación (necesitan NDVI), y el

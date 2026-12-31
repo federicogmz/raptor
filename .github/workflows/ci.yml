@@ -58,3 +58,27 @@ jobs:
           RAPTOR_APP_DIR: ${{ github.workspace }}
         run: |
           .venv/bin/pytest -v --cov=core --cov=webapp
+
+  test-windows-native:
+    name: Unit Tests (Windows Native)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install pure Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi uvicorn python-multipart pytest httpx pillow numpy
+
+      - name: Run native Windows validation tests
+        env:
+          RAPTOR_APP_DIR: ${{ github.workspace }}
+        run: |
+          pytest -v tests/test_native_platform_and_config.py tests/test_native_sources_and_webapp.py tests/test_native_pipeline_equivalence.py

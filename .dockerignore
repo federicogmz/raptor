@@ -25,3 +25,5 @@ projects/
 node_modules/
 tools/
 scratch/
+desktop/src-tauri/target/
+.pixi/
