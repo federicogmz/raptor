@@ -620,6 +620,8 @@ cmd_run() {
   fi
 
   local args=(--rm --init -e "MODE=$mode" -e "SKIP_ODM=$reuse" -e "VERBOSE=$verbose" -e "PRESET=$preset" -e "TERRENO=$terreno" -e "SUB_SAMPLE=$subsample")
+  [[ -n "${RAPTOR_DOCKER_CPUS:-}" ]] && args+=(--cpus "${RAPTOR_DOCKER_CPUS}")
+  [[ -n "${RAPTOR_DOCKER_MEMORY:-}" ]] && args+=(--memory "${RAPTOR_DOCKER_MEMORY}")
   [[ -n "$concurrency" ]] && args+=(-e "MAX_CONCURRENCY=$concurrency")
   if [[ -n "$thermal_backend" ]]; then
     args+=(-e "THERMAL_BACKEND=$thermal_backend")
@@ -639,6 +641,13 @@ cmd_run() {
   [[ -n "${RAPTOR_TEXTURING_CONCURRENCY:-}" ]] && args+=(-e "RAPTOR_TEXTURING_CONCURRENCY=${RAPTOR_TEXTURING_CONCURRENCY}")
   [[ -n "${RAPTOR_LARGE_SCENE_PHOTOS:-}" ]] && args+=(-e "RAPTOR_LARGE_SCENE_PHOTOS=${RAPTOR_LARGE_SCENE_PHOTOS}")
   [[ -n "${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}" ]] && args+=(-e "RAPTOR_SKIP_3DMODEL_LARGE_SCENE=${RAPTOR_SKIP_3DMODEL_LARGE_SCENE}")
+  [[ -n "${RAPTOR_BUILD_3DMODEL:-}" ]] && args+=(-e "RAPTOR_BUILD_3DMODEL=${RAPTOR_BUILD_3DMODEL}")
+  [[ -n "${RAPTOR_FEATURE_TYPE:-}" ]] && args+=(-e "RAPTOR_FEATURE_TYPE=${RAPTOR_FEATURE_TYPE}")
+  [[ -n "${RAPTOR_THERMAL_FEATURE_TYPE:-}" ]] && args+=(-e "RAPTOR_THERMAL_FEATURE_TYPE=${RAPTOR_THERMAL_FEATURE_TYPE}")
+  [[ -n "${RAPTOR_ODM_SPLIT:-}" ]] && args+=(-e "RAPTOR_ODM_SPLIT=${RAPTOR_ODM_SPLIT}")
+  [[ -n "${RAPTOR_ODM_SPLIT_OVERLAP:-}" ]] && args+=(-e "RAPTOR_ODM_SPLIT_OVERLAP=${RAPTOR_ODM_SPLIT_OVERLAP}")
+  [[ -n "${RAPTOR_ODM_SPLIT_ALLOW_GCP:-}" ]] && args+=(-e "RAPTOR_ODM_SPLIT_ALLOW_GCP=${RAPTOR_ODM_SPLIT_ALLOW_GCP}")
+  [[ -n "${RAPTOR_MERGE_SKIP_BLENDING:-}" ]] && args+=(-e "RAPTOR_MERGE_SKIP_BLENDING=${RAPTOR_MERGE_SKIP_BLENDING}")
   local _tvar _tval
   for _tvar in THERMAL_EMISSIVITY THERMAL_HUMIDITY THERMAL_DISTANCE THERMAL_REFLECTION; do
     _tval="${!_tvar:-}"
@@ -771,6 +780,8 @@ EOF
   asegurar_docker
   runs="$(abs "$runs")"; mkdir -p "$runs"
   local args=(-p "${port}:${port}" -v "$runs:$C_RUNS" -e "PORT=$port")
+  [[ -n "${RAPTOR_DOCKER_CPUS:-}" ]] && args+=(--cpus "${RAPTOR_DOCKER_CPUS}")
+  [[ -n "${RAPTOR_DOCKER_MEMORY:-}" ]] && args+=(--memory "${RAPTOR_DOCKER_MEMORY}")
   [[ -n "${RAPTOR_OPTIMIZE_DISK:-}" ]] && args+=(-e "RAPTOR_OPTIMIZE_DISK=${RAPTOR_OPTIMIZE_DISK}")
   [[ -n "${RAPTOR_FORCE_ODM:-}" ]] && args+=(-e "RAPTOR_FORCE_ODM=${RAPTOR_FORCE_ODM}")
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
@@ -779,6 +790,13 @@ EOF
   [[ -n "${RAPTOR_TEXTURING_CONCURRENCY:-}" ]] && args+=(-e "RAPTOR_TEXTURING_CONCURRENCY=${RAPTOR_TEXTURING_CONCURRENCY}")
   [[ -n "${RAPTOR_LARGE_SCENE_PHOTOS:-}" ]] && args+=(-e "RAPTOR_LARGE_SCENE_PHOTOS=${RAPTOR_LARGE_SCENE_PHOTOS}")
   [[ -n "${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}" ]] && args+=(-e "RAPTOR_SKIP_3DMODEL_LARGE_SCENE=${RAPTOR_SKIP_3DMODEL_LARGE_SCENE}")
+  [[ -n "${RAPTOR_BUILD_3DMODEL:-}" ]] && args+=(-e "RAPTOR_BUILD_3DMODEL=${RAPTOR_BUILD_3DMODEL}")
+  [[ -n "${RAPTOR_FEATURE_TYPE:-}" ]] && args+=(-e "RAPTOR_FEATURE_TYPE=${RAPTOR_FEATURE_TYPE}")
+  [[ -n "${RAPTOR_THERMAL_FEATURE_TYPE:-}" ]] && args+=(-e "RAPTOR_THERMAL_FEATURE_TYPE=${RAPTOR_THERMAL_FEATURE_TYPE}")
+  [[ -n "${RAPTOR_ODM_SPLIT:-}" ]] && args+=(-e "RAPTOR_ODM_SPLIT=${RAPTOR_ODM_SPLIT}")
+  [[ -n "${RAPTOR_ODM_SPLIT_OVERLAP:-}" ]] && args+=(-e "RAPTOR_ODM_SPLIT_OVERLAP=${RAPTOR_ODM_SPLIT_OVERLAP}")
+  [[ -n "${RAPTOR_ODM_SPLIT_ALLOW_GCP:-}" ]] && args+=(-e "RAPTOR_ODM_SPLIT_ALLOW_GCP=${RAPTOR_ODM_SPLIT_ALLOW_GCP}")
+  [[ -n "${RAPTOR_MERGE_SKIP_BLENDING:-}" ]] && args+=(-e "RAPTOR_MERGE_SKIP_BLENDING=${RAPTOR_MERGE_SKIP_BLENDING}")
   local _tvar _tval
   for _tvar in THERMAL_EMISSIVITY THERMAL_HUMIDITY THERMAL_DISTANCE THERMAL_REFLECTION; do
     _tval="${!_tvar:-}"

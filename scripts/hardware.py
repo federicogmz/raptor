@@ -31,18 +31,56 @@ def cpu_count():
     return os.cpu_count() or 4
 
 
+_PROC_MEMINFO = "/proc/meminfo"
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_CGROUP_UNBOUNDED_BYTES = 1 << 60
+
+
+def _read_int_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _cgroup_mem_available_mb(cgroup_root=None):
+    """RAM disponible bajo cuota cgroup del contenedor (v2 y fallback v1), o
+    None si no hay límite cgroup acotado."""
+    root = cgroup_root or _CGROUP_ROOT
+    # cgroup v2: memory.max ("max" cuando no está acotado) + memory.current
+    v2_max = _read_int_file(os.path.join(root, "memory.max"))
+    if v2_max is not None and 0 <= v2_max < _CGROUP_UNBOUNDED_BYTES:
+        v2_cur = _read_int_file(os.path.join(root, "memory.current"))
+        if v2_cur is not None:
+            return max(0, v2_max - v2_cur) // (1024 * 1024)
+    # Fallback cgroup v1: memory/memory.limit_in_bytes + memory.usage_in_bytes
+    v1_lim = _read_int_file(os.path.join(root, "memory", "memory.limit_in_bytes"))
+    if v1_lim is not None and 0 <= v1_lim < _CGROUP_UNBOUNDED_BYTES:
+        v1_use = _read_int_file(os.path.join(root, "memory", "memory.usage_in_bytes"))
+        if v1_use is not None:
+            return max(0, v1_lim - v1_use) // (1024 * 1024)
+    return None
+
+
 def mem_available_mb():
     """RAM realmente disponible (no la total): lo que puede usarse ahora sin
-    empujar a otros procesos a swap. Ninguna corrida de ODM debería
-    planificarse contra la RAM total de la máquina."""
+    empujar a otros procesos a swap, acotada por el límite cgroup Docker
+    (--memory / RAPTOR_DOCKER_MEMORY) cuando existe. Ninguna corrida de ODM
+    debería planificarse contra la RAM total de la máquina."""
+    proc_avail = None
     try:
-        with open("/proc/meminfo") as f:
+        with open(_PROC_MEMINFO, encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) // 1024
+                    proc_avail = int(line.split()[1]) // 1024
+                    break
     except (FileNotFoundError, ValueError, IndexError):
         pass
-    return None
+    cgroup_avail = _cgroup_mem_available_mb()
+    if proc_avail is not None and cgroup_avail is not None:
+        return min(proc_avail, cgroup_avail)
+    return proc_avail if proc_avail is not None else cgroup_avail
 
 
 def gpu_info():
@@ -185,14 +223,18 @@ def texturing_concurrency(megapixels, photo_count, ram_gb=None, base_conc=None, 
 
     cores = cpu_count()
     avail_mb = int(float(ram_gb) * 1024) if ram_gb is not None else mem_available_mb()
+    cpu_cap = None
+    if avail_mb and avail_mb > 0:
+        mb_per_thread_base = max(512, int(float(megapixels) * 1024 / 2))
+        cpu_cap = max(1, min(cores, int(avail_mb * 0.8 / mb_per_thread_base)))
     if base_conc is None:
-        if avail_mb and avail_mb > 0:
-            mb_per_thread_base = max(512, int(float(megapixels) * 1024 / 2))
-            base_conc = max(1, min(cores, int(avail_mb * 0.8 / mb_per_thread_base)))
-        else:
-            base_conc = cores
+        base_conc = cpu_cap if cpu_cap is not None else cores
     else:
         base_conc = max(1, int(base_conc))
+        # mvs_texturing (texrecon) es 100% CPU/RAM (sin offload GPU):
+        # nunca heredar hilos inflados por GPU_DENSE_RAM_FACTOR.
+        if cpu_cap is not None:
+            base_conc = min(base_conc, cpu_cap)
 
     photos = max(0, int(photo_count))
     if photos <= _large_scene_threshold():
@@ -260,6 +302,14 @@ LIGHT_MP = 2.0
 # durante horas) de un proyecto con la de otro — para eso alcanza con dos.
 # Subirlo es un número acá, no un cambio de diseño.
 MAX_PROYECTOS_PARALELOS = 2
+
+# Umbral mínimo de RAM disponible (MiB) para permitir proyectos ODM en paralelo
+# en modo automático (max_paralelo=None). Cubre equipos de 64 GB RAM reales
+# (p. ej. Horus/Apolo, donde correr RGB + térmico a la vez satura RAM/swap en
+# mvs_texturing/odm_meshing y dispara earlyoom SIGTERM). Equipos >= 96–128 GB
+# siguen solapando automáticamente; RAPTOR_ODM_PARALELO=2 permite forzarlo si
+# el operador lo pide y la fórmula memory-aware lo admite.
+MIN_RAM_PARALELO_MB = 72 * 1024
 
 
 def odm_slots(perfiles_mp, ram_frac=0.8, override=None, max_paralelo=None):
@@ -339,16 +389,20 @@ def odm_slots(perfiles_mp, ram_frac=0.8, override=None, max_paralelo=None):
         return out
 
     livianos = [LIGHT_MP] * len(perfiles)
-    if tope == 1 or not avail or avail <= 0:
-        # Sin dato de memoria no se arriesga nada: uno por vez, como siempre.
-        return {"slots": 1, "hilos": _reparto(1, perfiles, gpu_aware=True), "hilos_light": _reparto(1, livianos)}
+    # Fase 2 ejecuta etapas 100% CPU/RAM (odm_meshing, mvs_texturing, odm_dem,
+    # odm_orthophoto) bajo el mismo --max-concurrency que openmvs: NO aplicar
+    # GPU_DENSE_RAM_FACTOR (gpu_aware=False) evita sobreasignar hilos a etapas CPU.
+    if tope == 1 or not avail or avail <= 0 or (max_paralelo is None and avail <= MIN_RAM_PARALELO_MB):
+        # Sin dato de memoria o en máquinas <= 72 GB RAM libres (modo auto):
+        # un proyecto por vez para evitar saturación/OOM entre sensores.
+        return {"slots": 1, "hilos": _reparto(1, perfiles, gpu_aware=False), "hilos_light": _reparto(1, livianos)}
 
     slots = 1
     for n in range(tope, 1, -1):
         # Solo importan los n primeros: son los que de verdad van a coincidir
         # en la tanda inicial, y las siguientes usan el mismo reparto. Tienen
         # que entrar con un mínimo digno en AMBAS fases, no solo en una.
-        pesados = _reparto(n, perfiles, gpu_aware=True)[:n]
+        pesados = _reparto(n, perfiles, gpu_aware=False)[:n]
         light = _reparto(n, livianos)[:n]
         if all(h >= MIN_HILOS_POR_PROYECTO for h in pesados + light):
             slots = n
@@ -356,7 +410,7 @@ def odm_slots(perfiles_mp, ram_frac=0.8, override=None, max_paralelo=None):
 
     return {
         "slots": slots,
-        "hilos": _reparto(slots, perfiles, gpu_aware=True),
+        "hilos": _reparto(slots, perfiles, gpu_aware=False),
         "hilos_light": _reparto(slots, livianos),
     }
 
@@ -436,7 +490,7 @@ PRESETS = {
         "feature_quality": "high",
         "res_cm": 4,
         "min_features": 8000,
-        "matcher_neighbors": 8,
+        "matcher_neighbors": 12,
         "sfm_algorithm": "incremental",
         "hybrid_ba": True,
         "fast_orthophoto": False,

@@ -32,6 +32,12 @@
 #   RAPTOR_ODM_PARALELO  cuántas reconstrucciones a la vez (default: auto)
 #   RAPTOR_OPTIMIZE_DISK 1 (default) = purga de intermedios al cerrar run_odm y tras exportar; 0 = conservar todo
 #   RAPTOR_FORCE_ODM     1 = purgar artefactos previos y reconstruir desde cero (ignora .raptor_odm_ok)
+#   RAPTOR_BUILD_3DMODEL 0 (default, pasa --skip-3dmodel en GIS 2.5D) | 1 (malla 3D con techo --mesh-size 200000)
+#   RAPTOR_FEATURE_TYPE  override extractor de features (default: sift/PopSift con GPU, dspsift sin GPU)
+#   RAPTOR_THERMAL_FEATURE_TYPE override extractor térmico (default: sift para bajo contraste LWIR)
+#   RAPTOR_ODM_SPLIT     0 (default, off) | N>0 activa --split N (pasada única; auto-off si hay GCP salvo RAPTOR_ODM_SPLIT_ALLOW_GCP=1)
+#   RAPTOR_ODM_SPLIT_OVERLAP  solape entre submodelos en metros (default: 150)
+#   RAPTOR_MERGE_SKIP_BLENDING 1 = pasa --merge-skip-blending cuando --split está activo
 #   PORT / SERVE / VERBOSE
 #
 # Entrega opcional (sin EXPORT_DIR no se exporta nada):
@@ -745,6 +751,88 @@ publish_partial() {
 # cualquier otra — nunca un número fijo.
 LIGHT_CONCURRENCY=$(safe_concurrency 2)
 
+# Calcula la lista de CPUs segura para acotar afinidad (taskset) y contener el
+# bug C++ de mvs-texturing/texrecon.cpp:59 (TBB ignora --max-concurrency y usa
+# todos los cores visibles por sched_getaffinity). Respeta la afinidad real del
+# proceso (--cpuset-cpus parcial), prioriza 1 hilo por core físico antes de
+# hermanos HT y asigna rangos disjuntos cuando hay múltiples slots en paralelo.
+_odm_taskset_cpus() {
+  local conc="$1"
+  local slot_idx="${2:-${RAPTOR_ODM_SLOT_IDX:-0}}"
+  local total_slots="${3:-${RAPTOR_ODM_SLOTS:-1}}"
+  command -v taskset >/dev/null 2>&1 || return 1
+  [[ "$conc" =~ ^[0-9]+$ && "$conc" -ge 1 ]] || return 1
+  [[ "$slot_idx" =~ ^[0-9]+$ ]] || slot_idx=0
+  [[ "$total_slots" =~ ^[0-9]+$ && "$total_slots" -ge 1 ]] || total_slots=1
+  local cand=""
+  cand="$(command python3 - "$conc" "$slot_idx" "$total_slots" <<'PY' 2>/dev/null || true
+import os, sys
+
+conc = int(sys.argv[1])
+slot_idx = int(sys.argv[2])
+total_slots = max(1, int(sys.argv[3]))
+topo_dir = os.environ.get("RAPTOR_CPU_TOPOLOGY_DIR", "/sys/devices/system/cpu")
+
+try:
+    allowed = sorted(os.sched_getaffinity(0))
+except (AttributeError, OSError):
+    sys.exit(1)
+
+if not allowed:
+    sys.exit(1)
+
+by_core = {}
+for cpu in allowed:
+    core_id = str(cpu)
+    pkg_id = "0"
+    try:
+        with open(os.path.join(topo_dir, f"cpu{cpu}", "topology", "core_id"), encoding="utf-8") as f:
+            v = f.read().strip()
+            if v:
+                core_id = v
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(topo_dir, f"cpu{cpu}", "topology", "physical_package_id"), encoding="utf-8") as f:
+            v = f.read().strip()
+            if v:
+                pkg_id = v
+    except OSError:
+        pass
+    by_core.setdefault((pkg_id, core_id), []).append(cpu)
+
+# Primera pasada: 1 hilo por core físico; siguientes pasadas: hermanos HT.
+ordered = []
+queues = list(by_core.values())
+while queues:
+    nxt = []
+    for q in queues:
+        ordered.append(q.pop(0))
+        if q:
+            nxt.append(q)
+    queues = nxt
+
+if total_slots > 1:
+    pool = ordered[slot_idx % total_slots :: total_slots]
+    if not pool:
+        pool = ordered
+else:
+    pool = ordered
+
+picked = pool[:conc]
+if not picked:
+    sys.exit(1)
+print(",".join(str(c) for c in picked))
+PY
+)"
+  [[ -n "$cand" ]] || return 1
+  if taskset -c "$cand" true >/dev/null 2>&1; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
 # Una invocación de ODM (run.py) con su filtro de progreso. Devuelve el exit
 # code de ODM, NO el del filtro (de ahí PIPESTATUS): el filtro consume el
 # pipe y termina bien aunque ODM haya reventado.
@@ -755,13 +843,26 @@ _odm_invocar() {
   local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
   local filtro=(python3 /app/scripts/odm_progress_filter.py "ODM ${label^^}" "$logfile")
   [[ -n "$resume" ]] && filtro+=("$resume")
-  (cd /code && python3 run.py --project-path /app/processing "$name" "$@" \
-      --max-concurrency "$conc") 2>&1 | "${filtro[@]}"
+  local _ts_cpus="" _ncpus=0 _slots="${RAPTOR_ODM_SLOTS:-1}"
+  _ncpus="$(nproc 2>/dev/null || echo 0)"
+  if declare -F _odm_taskset_cpus >/dev/null 2>&1 \
+     && [[ "$resume" == "mvs_texturing" || ( "$_slots" =~ ^[0-9]+$ && "$_slots" -gt 1 ) || ( "$_ncpus" =~ ^[0-9]+$ && "$_ncpus" -gt 0 && "$conc" -lt "$_ncpus" ) ]]; then
+    _ts_cpus="$(_odm_taskset_cpus "$conc" "${RAPTOR_ODM_SLOT_IDX:-0}" "$_slots" 2>/dev/null || true)"
+  fi
+  (
+    export OMP_NUM_THREADS="$conc" OPENBLAS_NUM_THREADS="$conc" MKL_NUM_THREADS="$conc"
+    if [[ -n "$_ts_cpus" ]]; then
+      taskset -pc "$_ts_cpus" "$BASHPID" >/dev/null 2>&1 || true
+    fi
+    cd /code && python3 run.py --project-path /app/processing "$name" "$@" \
+        --max-concurrency "$conc"
+  ) 2>&1 | "${filtro[@]}"
   return "${PIPESTATUS[0]}"
 }
 
 # Firma SHA-1 del proyecto ODM; invalida el reuso ante cambios en flags,
-# nombres/tamaños en images/, geo.txt o manifiesto fuente (.exif_limpio_v1.json).
+# nombres/tamaños en images/, geo.txt, manifiesto fuente (.exif_limpio_v1.json),
+# semilla/GCP, split o decisión efectiva de skip_3dmodel.
 _firma_proyecto_odm() {
   local proj_dir="$1"; shift
   {
@@ -780,9 +881,12 @@ _firma_proyecto_odm() {
     local _seed_env="${RAPTOR_CAMERA_SEED:-1}"
     _seed_env="${_seed_env//[[:space:]]/}"
     _seed_env="${_seed_env,,}"
-    local _has_cam=0 _arg
+    local _has_cam=0 _fast_ortho=0 _skip_3d=0 _use_3d=0 _arg
     for _arg in "$@"; do
       [[ "$_arg" == "--cameras" || "$_arg" == --cameras=* ]] && _has_cam=1
+      [[ "$_arg" == "--fast-orthophoto" ]] && _fast_ortho=1
+      [[ "$_arg" == "--skip-3dmodel" ]] && _skip_3d=1
+      [[ "$_arg" == "--use-3dmesh" ]] && _use_3d=1
     done
     if [[ "$_seed_env" != "0" && "$_seed_env" != "false" && "$_seed_env" != "no" && "$_seed_env" != "off" \
        && "$_has_cam" -eq 0 && -s "$proj_dir/.raptor_camera_seed.json" ]]; then
@@ -790,6 +894,55 @@ _firma_proyecto_odm() {
     fi
     if [[ -f "$proj_dir/gcp_list.txt" ]]; then
       sha1sum "$proj_dir/gcp_list.txt" 2>/dev/null | awk '{print "gcp=" $1}'
+    fi
+    local _sp_cfg="${RAPTOR_ODM_SPLIT:-0}"
+    _sp_cfg="${_sp_cfg//[[:space:]]/}"
+    if [[ "$_sp_cfg" =~ ^[0-9]+$ && "$_sp_cfg" -gt 0 ]]; then
+      local _sp_ov="${RAPTOR_ODM_SPLIT_OVERLAP:-150}"
+      _sp_ov="${_sp_ov//[[:space:]]/}"
+      [[ "$_sp_ov" =~ ^[0-9]+$ ]] || _sp_ov=150
+      local _sp_nb="${RAPTOR_MERGE_SKIP_BLENDING:-0}"
+      _sp_nb="${_sp_nb//[[:space:]]/}"; _sp_nb="${_sp_nb,,}"
+      local _sp_ag="${RAPTOR_ODM_SPLIT_ALLOW_GCP:-0}"
+      _sp_ag="${_sp_ag//[[:space:]]/}"; _sp_ag="${_sp_ag,,}"
+      printf 'split=%s:%s:%s:%s\n' "$_sp_cfg" "$_sp_ov" "$_sp_nb" "$_sp_ag"
+    fi
+    local _pcount=0 _ls_thr="${RAPTOR_LARGE_SCENE_PHOTOS:-1000}" _is_ls=0
+    [[ "$_ls_thr" =~ ^[0-9]+$ ]] || _ls_thr=1000
+    if [[ -d "$proj_dir/images" ]]; then
+      _pcount="$(find -L "$proj_dir/images" -maxdepth 1 -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.tif' -o -iname '*.tiff' -o -iname '*.png' \) \
+        2>/dev/null | wc -l | tr -d '[:space:]')"
+      [[ "$_pcount" =~ ^[0-9]+$ ]] || _pcount=0
+    fi
+    [[ "$_fast_ortho" -eq 0 && "$_pcount" -gt "$_ls_thr" ]] && _is_ls=1
+    local _b3d="${RAPTOR_BUILD_3DMODEL:-}"
+    _b3d="${_b3d//[[:space:]]/}"; _b3d="${_b3d,,}"
+    local _s3d_ls="${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-1}"
+    _s3d_ls="${_s3d_ls//[[:space:]]/}"; _s3d_ls="${_s3d_ls,,}"
+    local _s3d_ls_off=0
+    if [[ "$_s3d_ls" == "0" || "$_s3d_ls" == "false" || "$_s3d_ls" == "no" || "$_s3d_ls" == "off" ]]; then
+      _s3d_ls_off=1
+    fi
+    local _want_3d=0
+    if [[ "$_use_3d" -eq 1 ]]; then
+      _want_3d=1
+    elif [[ "$_b3d" == "1" || "$_b3d" == "true" || "$_b3d" == "yes" || "$_b3d" == "on" ]]; then
+      _want_3d=1
+    elif [[ -z "$_b3d" && -n "${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}" && "$_s3d_ls_off" -eq 1 ]]; then
+      _want_3d=1
+    fi
+    if [[ "$_use_3d" -eq 1 ]]; then
+      _skip_3d=0
+    elif [[ "$_skip_3d" -eq 1 ]]; then
+      :
+    elif [[ "$_want_3d" -eq 0 ]]; then
+      _skip_3d=1
+    elif [[ "$_is_ls" -eq 1 && "$_s3d_ls_off" -eq 0 ]]; then
+      _skip_3d=1
+    fi
+    if [[ "$_skip_3d" -eq 0 ]]; then
+      printf 'skip3d=0\n'
     fi
   } | sha1sum | awk '{print $1}'
 }
@@ -997,6 +1150,7 @@ _odm_detect_resume_stage() {
 # productos consumidos aguas abajo (reconstruction.json, stats, ortofoto, .laz, DSM).
 _odm_cleanup_intermediates() {
   local p="${1:-}"
+  local skip_3d="${2:-1}"
   [[ -n "$p" && -d "$p" ]] || return 0
   rm -rf \
     "$p/opensfm/features" \
@@ -1011,8 +1165,11 @@ _odm_cleanup_intermediates() {
     "$p/opensfm/undistorted/openmvs/depthmaps" \
     "$p/opensfm/undistorted/openmvs"/scene_dense* \
     "$p/odm_filterpoints/point_cloud.ply" \
-    "$p/odm_meshing/odm_mesh.ply" \
-    "$p/odm_meshing/odm_25dmesh.ply"
+    "$p/odm_meshing/odm_25dmesh.ply" \
+    "$p/submodels"
+  if [[ "$skip_3d" != "0" ]]; then
+    rm -rf "$p/odm_meshing/odm_mesh.ply"
+  fi
 }
 
 run_odm() {
@@ -1050,7 +1207,7 @@ run_odm() {
   fi
   : > "$logfile"
 
-  local fast_ortho=0 needs_dsm=0 needs_dtm=0 has_user_cameras=0 skip_3dmodel=0 use_3dmesh=0 a
+  local fast_ortho=0 needs_dsm=0 needs_dtm=0 has_user_cameras=0 skip_3dmodel=0 use_3dmesh=0 has_mesh_size=0 a
   for a in "$@"; do
     [[ "$a" == "--fast-orthophoto" ]] && fast_ortho=1
     [[ "$a" == "--dsm" ]] && needs_dsm=1
@@ -1058,6 +1215,7 @@ run_odm() {
     [[ "$a" == "--cameras" || "$a" == --cameras=* ]] && has_user_cameras=1
     [[ "$a" == "--skip-3dmodel" ]] && skip_3dmodel=1
     [[ "$a" == "--use-3dmesh" ]] && use_3dmesh=1
+    [[ "$a" == "--mesh-size" || "$a" == --mesh-size=* ]] && has_mesh_size=1
   done
 
   local seed_file="${proj_dir}/.raptor_camera_seed.json"
@@ -1089,7 +1247,7 @@ run_odm() {
     local firma_ok
     firma_ok="$(cat "$ok_marker" 2>/dev/null || true)"
     if [[ "$firma" == "$firma_ok" \
-       && -s "${proj_dir}/opensfm/reconstruction.json" \
+       && ( -s "${proj_dir}/opensfm/reconstruction.json" || -f "${proj_dir}/opensfm/split_done.txt" ) \
        && -s "${proj_dir}/odm_orthophoto/odm_orthophoto.tif" \
        && -s "${proj_dir}/odm_georeferencing/odm_georeferenced_model.laz" \
        && ( "$needs_dsm" -eq 0 || -s "${proj_dir}/odm_dem/dsm.tif" ) \
@@ -1144,7 +1302,7 @@ run_odm() {
       "${proj_dir}/odm_texturing" "${proj_dir}/odm_texturing_25d" \
       "${proj_dir}/odm_georeferencing" "${proj_dir}/odm_orthophoto" \
       "${proj_dir}/odm_dem" "${proj_dir}/odm_report" \
-      "${proj_dir}/entwine_pointcloud"; do
+      "${proj_dir}/entwine_pointcloud" "${proj_dir}/submodels"; do
       if [[ -e "$_art" || -L "$_art" ]]; then
         has_prev_artifacts=1
         break
@@ -1184,6 +1342,7 @@ run_odm() {
     fi
     [[ -e "$purgado_marker" ]] || touch "$purgado_marker" || return 1
     rm -rf "$ok_marker" "$phase1_marker" "$sig_marker" "$seed_used_marker" \
+           "${proj_dir}/.raptor_keep_3dmodel" \
            "${proj_dir}"/.raptor_stage_done_* \
            "${proj_dir}/.raptor_images.json.bak" \
            "${proj_dir}/options.json" \
@@ -1193,7 +1352,7 @@ run_odm() {
            "${proj_dir}/odm_texturing" "${proj_dir}/odm_texturing_25d" \
            "${proj_dir}/odm_georeferencing" "${proj_dir}/odm_orthophoto" \
            "${proj_dir}/odm_dem" "${proj_dir}/odm_report" \
-           "${proj_dir}/entwine_pointcloud" \
+           "${proj_dir}/entwine_pointcloud" "${proj_dir}/submodels" \
       || { echo "❌ Purga incompleta en ${proj_dir}" | tee -a "$logfile" || true; return 1; }
     rm -f "$gcp_used_marker" "$gcp_used_json" || return 1
     rm -rf "$purgado_marker" || return 1
@@ -1230,18 +1389,45 @@ run_odm() {
   local is_large_scene=0
   [[ "$fast_ortho" -eq 0 && "$photo_count" -gt "$large_scene_thresh" ]] && is_large_scene=1
 
-  # RAPTOR no exporta ni consume odm_texturing/ (solo odm_texturing_25d para la
-  # ortofoto, y _purgar_intermedios_odm borra odm_texturing/ al cerrar). En escenas
-  # grandes (> 1000 fotos), --skip-3dmodel evita construir y texturizar la malla 3D
-  # en 2a/2b/2c; RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0 lo desactiva.
-  local skip_3d_flag=()
+  # Por defecto (RAPTOR_BUILD_3DMODEL=0), toda corrida GIS 2.5D pasa
+  # --skip-3dmodel (0% pérdida en ortofoto, DSM, DTM y COPC).
+  # Opt-in explícito: RAPTOR_BUILD_3DMODEL=1 (o --use-3dmesh, o compatibilidad
+  # 57fd410 RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0 con RAPTOR_BUILD_3DMODEL sin definir)
+  # habilita malla 3D texturizada con techo --mesh-size 200000 si no se fijó.
+  # En escenas grandes (> 1000 fotos), RAPTOR_SKIP_3DMODEL_LARGE_SCENE=1 (default)
+  # sigue protegiendo incluso si RAPTOR_BUILD_3DMODEL=1 (salvo --use-3dmesh).
+  local skip_3d_flag=() mesh_size_flag=()
+  local build_3d_raw="${RAPTOR_BUILD_3DMODEL:-}"
+  build_3d_raw="${build_3d_raw//[[:space:]]/}"; build_3d_raw="${build_3d_raw,,}"
   local skip_3d_large="${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-1}"
-  skip_3d_large="${skip_3d_large//[[:space:]]/}"
-  skip_3d_large="${skip_3d_large,,}"
-  if [[ "$is_large_scene" -eq 1 && "$use_3dmesh" -eq 0 && "$skip_3dmodel" -eq 0 \
-     && "$skip_3d_large" != "0" && "$skip_3d_large" != "false" && "$skip_3d_large" != "no" && "$skip_3d_large" != "off" ]]; then
+  skip_3d_large="${skip_3d_large//[[:space:]]/}"; skip_3d_large="${skip_3d_large,,}"
+  local skip_3d_large_off=0
+  if [[ "$skip_3d_large" == "0" || "$skip_3d_large" == "false" || "$skip_3d_large" == "no" || "$skip_3d_large" == "off" ]]; then
+    skip_3d_large_off=1
+  fi
+  local want_3d=0
+  if [[ "$use_3dmesh" -eq 1 ]]; then
+    want_3d=1
+  elif [[ "$build_3d_raw" == "1" || "$build_3d_raw" == "true" || "$build_3d_raw" == "yes" || "$build_3d_raw" == "on" ]]; then
+    want_3d=1
+  elif [[ -z "$build_3d_raw" && -n "${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}" && "$skip_3d_large_off" -eq 1 ]]; then
+    want_3d=1
+  fi
+
+  if [[ "$use_3dmesh" -eq 1 ]]; then
+    skip_3dmodel=0
+  elif [[ "$skip_3dmodel" -eq 1 ]]; then
+    : # --skip-3dmodel ya viene en "$@" (p. ej. desde _odm_args)
+  elif [[ "$want_3d" -eq 0 ]]; then
     skip_3dmodel=1
     skip_3d_flag=(--skip-3dmodel)
+  elif [[ "$is_large_scene" -eq 1 && "$skip_3d_large_off" -eq 0 ]]; then
+    skip_3dmodel=1
+    skip_3d_flag=(--skip-3dmodel)
+    echo "🛡  ODM (${label}): escena grande (${photo_count} fotos > ${large_scene_thresh}) — aplicando --skip-3dmodel pese a RAPTOR_BUILD_3DMODEL=1 (fija RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0 para forzar malla 3D)" | tee -a "$logfile"
+  fi
+  if [[ "$skip_3dmodel" -eq 0 && "$fast_ortho" -eq 0 && "$has_mesh_size" -eq 0 ]]; then
+    mesh_size_flag=(--mesh-size 200000)
   fi
 
   local tex_conc="$heavy_conc"
@@ -1292,8 +1478,41 @@ run_odm() {
   # --fast-orthophoto cuando el intento previo del mismo vuelo registró Finished opensfm stage).
   local has_gcp=0
   [[ "$current_gcp" != "none" ]] && has_gcp=1
+
+  # Split-merge opt-in seguro (RAPTOR_ODM_SPLIT > 0 y photo_count > split_val).
+  # Default 0: evita issue #2034 (merge single-thread) y conserva resume 2a/2b/2c.
+  # Guarda GCP fail-safe: splitmerge.py descarta gcp_list.txt en submodelos con
+  # < 3 GCPs visibles; se desactiva automáticamente ante GCP salvo opt-in explícito.
+  local split_val="${RAPTOR_ODM_SPLIT:-0}"
+  split_val="${split_val//[[:space:]]/}"
+  [[ "$split_val" =~ ^[0-9]+$ ]] || split_val=0
+  local split_overlap="${RAPTOR_ODM_SPLIT_OVERLAP:-150}"
+  split_overlap="${split_overlap//[[:space:]]/}"
+  [[ "$split_overlap" =~ ^[0-9]+$ ]] || split_overlap=150
+  local split_allow_gcp_raw="${RAPTOR_ODM_SPLIT_ALLOW_GCP:-0}"
+  split_allow_gcp_raw="${split_allow_gcp_raw//[[:space:]]/}"; split_allow_gcp_raw="${split_allow_gcp_raw,,}"
+  local split_allow_gcp=0
+  if [[ "$split_allow_gcp_raw" == "1" || "$split_allow_gcp_raw" == "true" || "$split_allow_gcp_raw" == "yes" || "$split_allow_gcp_raw" == "on" ]]; then
+    split_allow_gcp=1
+  fi
+  local merge_skip_blend_raw="${RAPTOR_MERGE_SKIP_BLENDING:-0}"
+  merge_skip_blend_raw="${merge_skip_blend_raw//[[:space:]]/}"; merge_skip_blend_raw="${merge_skip_blend_raw,,}"
+  local use_split=0
+  local split_flags=()
+  if [[ "$split_val" -gt 0 && "$photo_count" -gt "$split_val" ]]; then
+    if [[ "$has_gcp" -eq 1 && "$split_allow_gcp" -eq 0 ]]; then
+      echo "⚠  ODM (${label}): --split ${split_val} desactivado automáticamente porque hay GCPs activos — splitmerge.py descarta gcp_list.txt en submodelos con < 3 GCPs visibles (usa RAPTOR_ODM_SPLIT_ALLOW_GCP=1 solo si cada submodelo tiene >= 3 GCPs)." | tee -a "$logfile"
+    else
+      use_split=1
+      split_flags=(--split "$split_val" --split-overlap "$split_overlap")
+      if [[ "$merge_skip_blend_raw" == "1" || "$merge_skip_blend_raw" == "true" || "$merge_skip_blend_raw" == "yes" || "$merge_skip_blend_raw" == "on" ]]; then
+        split_flags+=(--merge-skip-blending)
+      fi
+    fi
+  fi
+
   local phase1_intact=0
-  if [[ -s "${proj_dir}/opensfm/reconstruction.json" ]]; then
+  if [[ "$use_split" -eq 0 && -s "${proj_dir}/opensfm/reconstruction.json" ]]; then
     if [[ -f "$phase1_marker" && "$(cat "$phase1_marker" 2>/dev/null || true)" == "$firma" ]]; then
       phase1_intact=1
     elif _odm_stage_finished "opensfm" "$logfile" "$proj_dir"; then
@@ -1380,12 +1599,29 @@ run_odm() {
   set +e
   local status=0
   local last_stage="opensfm"
-  if [[ "$has_gcp" -eq 0 && "$fast_ortho" -eq 1 && -z "$resume_stage" ]]; then
+  if [[ "$use_split" -eq 1 ]]; then
+    # Split-merge (ODMSplitStage -> ODMMergeStage) es incompatible con
+    # --end-with opensfm / --rerun-from openmvs en el grafo de ODM 3.6.2:
+    # se invoca en pasada única con concurrencia CPU/RAM segura ($heavy_conc).
+    rm -f "${proj_dir}/options.json"
+    last_stage="split"
+    echo "🔀 ODM (${label}): split-merge activo (${photo_count} fotos > ${split_val}, overlap=${split_overlap}m) — pasada única con ${heavy_conc} hilos" | tee -a "$logfile"
+    _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "" "$@" \
+      ${split_flags[@]+"${split_flags[@]}"} \
+      ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} \
+      ${mesh_size_flag[@]+"${mesh_size_flag[@]}"} \
+      ${cam_flag[@]+"${cam_flag[@]}"} \
+      ${gcp_flags[@]+"${gcp_flags[@]}"}
+    status=$?
+    if [[ $status -eq 0 && ! -s "${proj_dir}/opensfm/reconstruction.json" ]]; then
+      echo "⚠  ODM (${label}): modo --split completó sin opensfm/reconstruction.json en la raíz del proyecto — el recorte por casco (trim_low_overlap_edges) y la métrica '% fotos reconstruidas' de compute_flight_quality quedan degradados/no disponibles para este sensor." | tee -a "$logfile"
+    fi
+  elif [[ "$has_gcp" -eq 0 && "$fast_ortho" -eq 1 && -z "$resume_stage" ]]; then
     # Elimina options.json antes de invocar ODM: solo lo lee run.py:find_rerun_stage()
     # y ODM 3.6.2 muta args.cameras con *_prior, lo que dispararía cameras [changed] -> rmtree(opensfm).
     rm -f "${proj_dir}/options.json"
     last_stage="opensfm"
-    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"}
+    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"}
     status=$?
     if [[ $status -eq 0 && "$current_camseed" != "none" ]]; then
       _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
@@ -1433,10 +1669,10 @@ run_odm() {
       if [[ "$fast_ortho" -eq 1 ]]; then
         rm -f "${proj_dir}/options.json"
         last_stage="$phase2_start"
-        _odm_invocar "$name" "$light_conc" "$logfile" "$label" "$filter_resume" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
+        _odm_invocar "$name" "$light_conc" "$logfile" "$label" "$filter_resume" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
         status=$?
       elif [[ "$is_large_scene" -eq 1 ]]; then
-        echo "🛡  ODM (${label}): escena grande (${photo_count} fotos > ${large_scene_thresh}) — Fase 2 desde '${phase2_start}' (densa/post=${heavy_conc} hilos, mvs_texturing=${tex_conc} hilo(s) CPU/RAM${skip_3d_flag[*]:+, --skip-3dmodel})" | tee -a "$logfile"
+        echo "🛡  ODM (${label}): escena grande (${photo_count} fotos > ${large_scene_thresh}) — Fase 2 desde '${phase2_start}' (densa/post=${heavy_conc} hilos, mvs_texturing=${tex_conc} hilo(s) CPU/RAM$([[ "$skip_3dmodel" -eq 1 ]] && echo ', --skip-3dmodel'))" | tee -a "$logfile"
         if [[ "$phase2_start" == "openmvs" || "$phase2_start" == "odm_filterpoints" || "$phase2_start" == "odm_meshing" ]]; then
           rm -f "${proj_dir}/options.json" \
                 "${proj_dir}/.raptor_stage_done_odm_meshing" \
@@ -1444,7 +1680,7 @@ run_odm() {
           [[ "$phase2_start" == "openmvs" ]] && rm -f "${proj_dir}/.raptor_stage_done_openmvs" "${proj_dir}/.raptor_stage_done_odm_filterpoints"
           [[ "$phase2_start" == "odm_filterpoints" ]] && rm -f "${proj_dir}/.raptor_stage_done_odm_filterpoints"
           last_stage="$phase2_start"
-          _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$filter_resume" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start" --end-with odm_meshing
+          _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$filter_resume" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${mesh_size_flag[@]+"${mesh_size_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start" --end-with odm_meshing
           status=$?
           if [[ $status -eq 0 ]]; then
             touch "${proj_dir}/.raptor_stage_done_openmvs" \
@@ -1461,7 +1697,7 @@ run_odm() {
         if [[ $status -eq 0 && "$phase2_start" == "mvs_texturing" ]]; then
           rm -f "${proj_dir}/options.json" "${proj_dir}/.raptor_stage_done_mvs_texturing"
           last_stage="mvs_texturing"
-          _odm_invocar "$name" "$tex_conc" "$logfile" "$label" mvs_texturing "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from mvs_texturing --end-with mvs_texturing
+          _odm_invocar "$name" "$tex_conc" "$logfile" "$label" mvs_texturing "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${mesh_size_flag[@]+"${mesh_size_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from mvs_texturing --end-with mvs_texturing
           status=$?
           if [[ $status -eq 0 ]]; then
             touch "${proj_dir}/.raptor_stage_done_mvs_texturing"
@@ -1471,13 +1707,13 @@ run_odm() {
         if [[ $status -eq 0 ]]; then
           rm -f "${proj_dir}/options.json"
           last_stage="$phase2_start"
-          _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$phase2_start" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
+          _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$phase2_start" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${mesh_size_flag[@]+"${mesh_size_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
           status=$?
         fi
       else
         rm -f "${proj_dir}/options.json"
         last_stage="$phase2_start"
-        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$filter_resume" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
+        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$filter_resume" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${mesh_size_flag[@]+"${mesh_size_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
         status=$?
       fi
     fi
@@ -1577,8 +1813,13 @@ run_odm() {
   rm -f "$failure_json"
   mkdir -p "$proj_dir"
   printf '%s\n' "$firma" > "$sig_marker"
+  if [[ "$skip_3dmodel" -eq 0 ]]; then
+    : > "${proj_dir}/.raptor_keep_3dmodel"
+  else
+    rm -f "${proj_dir}/.raptor_keep_3dmodel"
+  fi
   if [[ "$opt_disk" -eq 1 ]]; then
-    _odm_cleanup_intermediates "$proj_dir"
+    _odm_cleanup_intermediates "$proj_dir" "$skip_3dmodel"
     printf '%s\n' "$firma" > "$ok_marker"
     if [[ -f "${proj_dir}/images.json" ]]; then
       cp -f "${proj_dir}/images.json" "${proj_dir}/.raptor_images.json.bak"
@@ -1767,11 +2008,51 @@ _odm_prep() {
 _odm_args() {
   local EXTREME=""
   local FEAT_QUALITY="$FEAT_QUALITY"
+  local PC_QUALITY="${PC_QUALITY:-medium}"
   local ODM_RES_CM="$ODM_RES_CM"
+  local MIN_FEATURES="$MIN_FEATURES"
   local MATCHER_NEIGHBORS="$MATCHER_NEIGHBORS"
   if [[ "${PRESET_NOMBRE:-}" == "vistazo" || "${PRESET_NOMBRE:-}" == "tactico" ]]; then
     EXTREME="--mesh-size 20000 --mesh-octree-depth 7"
   fi
+
+  # GPU CUDA disponible: con GPU activa PopSift (--feature-type sift) en RGB/MS/dband;
+  # sin GPU conserva default ODM (dspsift). Override manual vía RAPTOR_FEATURE_TYPE.
+  local _gpu_avail="${GPU_DISPONIBLE:-${RAPTOR_GPU_AVAILABLE:-}}"
+  if [[ -z "$_gpu_avail" ]]; then
+    if [[ -z "${ODM_NO_GPU:-}" ]] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+      _gpu_avail=1
+    else
+      _gpu_avail=0
+    fi
+  fi
+  local _ft_override="${RAPTOR_FEATURE_TYPE:-}"
+  _ft_override="${_ft_override//[[:space:]]/}"; _ft_override="${_ft_override,,}"
+  local _ft_flag=""
+  if [[ -n "$_ft_override" ]]; then
+    _ft_flag="--feature-type $_ft_override"
+  elif [[ "$_gpu_avail" == "1" ]]; then
+    _ft_flag="--feature-type sift"
+  fi
+
+  # Modelo 3D: --skip-3dmodel por defecto en flujos GIS 2.5D (RAPTOR_BUILD_3DMODEL=0).
+  # Opt-in RAPTOR_BUILD_3DMODEL=1 (o compatibilidad RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0
+  # con RAPTOR_BUILD_3DMODEL sin definir) habilita malla 3D con techo --mesh-size 200000
+  # cuando el preset no fija --mesh-size.
+  local _b3d_raw="${RAPTOR_BUILD_3DMODEL:-}"
+  _b3d_raw="${_b3d_raw//[[:space:]]/}"; _b3d_raw="${_b3d_raw,,}"
+  local _s3d_ls="${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}"
+  _s3d_ls="${_s3d_ls//[[:space:]]/}"; _s3d_ls="${_s3d_ls,,}"
+  local _model3d_flag="--skip-3dmodel"
+  if [[ "$_b3d_raw" == "1" || "$_b3d_raw" == "true" || "$_b3d_raw" == "yes" || "$_b3d_raw" == "on" ]] \
+     || [[ -z "$_b3d_raw" && ( "$_s3d_ls" == "0" || "$_s3d_ls" == "false" || "$_s3d_ls" == "no" || "$_s3d_ls" == "off" ) ]]; then
+    if [[ "$EXTREME" == *"--mesh-size"* ]]; then
+      _model3d_flag=""
+    else
+      _model3d_flag="--mesh-size 200000"
+    fi
+  fi
+
   case "$1" in
     rgb)
       # --dsm: el modelo de superficie de la misión sale de acá cuando hay
@@ -1781,18 +2062,30 @@ _odm_args() {
       # nube DISPERSA de SfM en vez de la densa. Mismo trade-off que banda D
       # ya asume siempre; acá queda atado al preset porque RGB SÍ tiene
       # sentido en calidad completa (es la fuente del DSM de la misión).
-      echo "--feature-quality $FEAT_QUALITY --orthophoto-resolution $ODM_RES_CM"\
+      echo "--feature-quality $FEAT_QUALITY $_ft_flag --matcher-type flann"\
+           "--orthophoto-resolution $ODM_RES_CM"\
            "--dsm --dem-resolution $ODM_RES_CM --crop 0 --dem-gapfill-steps 3"\
            "--min-num-features $MIN_FEATURES --matcher-neighbors $MATCHER_NEIGHBORS"\
            "--pc-quality $PC_QUALITY --sfm-algorithm $SFM_ALGORITHM --skip-report"\
            "$([[ "$FAST_ORTHOPHOTO_RGB" == "1" ]] && echo --fast-orthophoto)"\
-           "$EXTREME" ;;
+           "$_model3d_flag $EXTREME" ;;
     thermal)
       # --radiometric-calibration camera: dispara la conversión Kelvin×100→°C
       # nativa de ODM para DJI H20T (opendm/thermal.py) sobre los TIFF que
       # prepare_thermal_native_odm.py ya re-encodeó + etiquetó (Make=DJI,
       # Model=ZH20T, XMP Camera:BandName=LWIR), o ecuación de Planck nativa
       # sobre R-JPEG FLIR con BandName=LWIR.
+      # Tuning LWIR: --feature-type sift (reducción adaptativa de
+      # sift_peak_threshold en bajo contraste térmico) y, en presets no-tácticos,
+      # --pc-quality ultra (640 px 1:1 en 0.33 MP), >=18000 features y >=16 vecinos.
+      local _th_ft="${RAPTOR_THERMAL_FEATURE_TYPE:-${RAPTOR_FEATURE_TYPE:-sift}}"
+      _th_ft="${_th_ft//[[:space:]]/}"; _th_ft="${_th_ft,,}"
+      [[ -n "$_th_ft" ]] || _th_ft="sift"
+      if [[ "${FAST_ORTHOPHOTO_THERMAL:-0}" != "1" ]]; then
+        PC_QUALITY="ultra"
+        [[ "$MIN_FEATURES" =~ ^[0-9]+$ && "$MIN_FEATURES" -lt 18000 ]] && MIN_FEATURES=18000
+        [[ "$MATCHER_NEIGHBORS" =~ ^[0-9]+$ && "$MATCHER_NEIGHBORS" -lt 16 ]] && MATCHER_NEIGHBORS=16
+      fi
       local _th_meta="processing/thermal_native_odm/.raptor_thermal_meta.json"
       local _no_auto="${RAPTOR_THERMAL_NO_AUTOTUNE:-0}"
       _no_auto="${_no_auto//[[:space:]]/}"; _no_auto="${_no_auto,,}"
@@ -1844,13 +2137,14 @@ print(f"{fq}\n{res_s}\n{mn_s}")
       # --texturing-skip-global-seam-leveling: preserva la calibración absoluta
       # en °C entre cuadros al texturizar la malla (mvs-texturing no normaliza
       # ganancias/offsets de brillo entre costuras sobre datos radiométricos).
-      echo "--feature-quality $FEAT_QUALITY --radiometric-calibration camera"\
+      echo "--feature-quality $FEAT_QUALITY --feature-type $_th_ft --matcher-type flann"\
+           "--radiometric-calibration camera"\
            "--texturing-skip-global-seam-leveling"\
            "--orthophoto-resolution $ODM_RES_CM --crop 0"\
            "--min-num-features $MIN_FEATURES --matcher-neighbors $MATCHER_NEIGHBORS"\
            "--pc-quality $PC_QUALITY --sfm-algorithm $SFM_ALGORITHM --skip-report"\
            "$([[ "$FAST_ORTHOPHOTO_THERMAL" == "1" ]] && echo --fast-orthophoto)"\
-           "$EXTREME" ;;
+           "$_model3d_flag $EXTREME" ;;
     multispectral)
       # --radiometric-calibration camera+sun: usa el sensor de sol embebido en
       # cada banda (DJI M3M) para calibrar a reflectancia sin panel físico.
@@ -1861,12 +2155,13 @@ print(f"{fq}\n{res_s}\n{mn_s}")
       # ortomosaico e índices (NDVI/GNDVI/NDRE/MSAVI2) salen igual de la
       # dispersa. Sin esto el multiespectral quedaba como nuevo camino
       # crítico apenas RGB dejó de correr MVS: 60 min contra los ~50 de RGB.
-      echo "--feature-quality $FEAT_QUALITY --radiometric-calibration camera+sun"\
+      echo "--feature-quality $FEAT_QUALITY $_ft_flag --matcher-type flann"\
+           "--radiometric-calibration camera+sun"\
            "--dsm --dem-resolution $ODM_RES_CM --crop 0 --dem-gapfill-steps 3"\
            "--min-num-features $MIN_FEATURES --matcher-neighbors $MATCHER_NEIGHBORS"\
            "--pc-quality $PC_QUALITY --sfm-algorithm $SFM_ALGORITHM --skip-report"\
            "$([[ "$FAST_ORTHOPHOTO_RGB" == "1" ]] && echo --fast-orthophoto)"\
-           "$EXTREME" ;;
+           "$_model3d_flag $EXTREME" ;;
     dband)
       # Sin --dsm: el objetivo es un mosaico visible RÁPIDO para análisis
       # preliminar, no un modelo de superficie — si la misión también tiene
@@ -1881,7 +2176,8 @@ print(f"{fq}\n{res_s}\n{mn_s}")
       # directo de SfM a filterpoints (stages/odm_app.py) y arma la ortofoto
       # desde la nube DISPERSA — exactamente lo que banda D necesita.
       # pc-quality deja de aplicar (no hay MVS que lo use).
-      echo "--feature-quality $FEAT_QUALITY --orthophoto-resolution $ODM_RES_CM"\
+      echo "--feature-quality $FEAT_QUALITY $_ft_flag --matcher-type flann"\
+           "--orthophoto-resolution $ODM_RES_CM"\
            "--crop 0 --min-num-features $MIN_FEATURES"\
            "--matcher-neighbors $MATCHER_NEIGHBORS --fast-orthophoto"\
            "--sfm-algorithm $SFM_ALGORITHM --skip-report" ;;
@@ -1957,25 +2253,47 @@ _odm_export() {
 
 # Purga intermedios pesados que ODM no borra por sí solo una vez que COG y COPC
 # ya salieron a disco; conserva reconstruction.json, images.json, ortomosaico,
-# DSM y nube georreferenciada (.laz).
+# DSM, nube georreferenciada (.laz) y, si la corrida pidió modelo 3D
+# (skip_3dmodel == 0 / .raptor_keep_3dmodel), odm_meshing/ y odm_texturing/.
 _purgar_intermedios_odm() {
   [[ "${RAPTOR_OPTIMIZE_DISK:-1}" == "1" ]] || return 0
   local p="${1:-}"
+  local keep_3d="${2:-}"
   [[ -n "$p" && -d "$p/opensfm" ]] || return 0
-  local freed_kb=0 purged_any=0 target kb
-  for target in \
-    "$p/opensfm/.tracks.csv.bak" \
-    "$p/opensfm/undistorted" \
-    "$p/opensfm/features" \
-    "$p/opensfm/matches" \
-    "$p/opensfm/reports" \
-    "$p/opensfm/tracks.csv" \
-    "$p/openmvs" \
-    "$p/odm_filterpoints" \
-    "$p/odm_meshing" \
-    "$p/odm_texturing" \
+  if [[ -z "$keep_3d" ]]; then
+    if [[ -f "$p/.raptor_keep_3dmodel" ]]; then
+      keep_3d=1
+    elif [[ -f "$p/.raptor_odm_ok" ]]; then
+      keep_3d=0
+    else
+      local _b3d="${RAPTOR_BUILD_3DMODEL:-}"
+      _b3d="${_b3d//[[:space:]]/}"; _b3d="${_b3d,,}"
+      if [[ "$_b3d" == "1" || "$_b3d" == "true" || "$_b3d" == "yes" || "$_b3d" == "on" ]]; then
+        keep_3d=1
+      else
+        keep_3d=0
+      fi
+    fi
+  fi
+  local targets=(
+    "$p/opensfm/.tracks.csv.bak"
+    "$p/opensfm/undistorted"
+    "$p/opensfm/features"
+    "$p/opensfm/matches"
+    "$p/opensfm/reports"
+    "$p/opensfm/tracks.csv"
+    "$p/openmvs"
+    "$p/odm_filterpoints"
     "$p/odm_texturing_25d"
-  do
+    "$p/submodels"
+  )
+  if [[ "$keep_3d" == "1" ]]; then
+    targets+=("$p/odm_meshing/odm_25dmesh.ply")
+  else
+    targets+=("$p/odm_meshing" "$p/odm_texturing")
+  fi
+  local freed_kb=0 purged_any=0 target kb
+  for target in "${targets[@]}"; do
     if [[ -e "$target" ]]; then
       purged_any=1
       if [[ "${VERBOSE:-0}" == "1" ]]; then
@@ -2074,9 +2392,30 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
   # odm_slots() en scripts/hardware.py.
   _MPS=()
   for _l in "${ODM_ORDEN[@]}"; do _MPS+=("$(_odm_mp "$_l")"); done
+  # Si algún sensor activo supera el umbral de escena grande (> 1000 fotos),
+  # forzar ejecución secuencial (slots=1) salvo override explícito RAPTOR_ODM_PARALELO.
+  _ls_thresh="${RAPTOR_LARGE_SCENE_PHOTOS:-1000}"
+  [[ "$_ls_thresh" =~ ^[0-9]+$ ]] || _ls_thresh=1000
+  _has_large_sensor=0
+  _eff_rgb="${RGB_COUNT:-0}"; _eff_th="${TH_COUNT:-0}"; _eff_ms=$(( ${MS_COUNT:-0} * 4 )); _eff_db="${D_COUNT:-0}"
+  if [[ "${SUB_SAMPLE:-0}" -gt 1 ]]; then
+    _eff_rgb=$(( _eff_rgb / SUB_SAMPLE ))
+    _eff_th=$(( _eff_th / SUB_SAMPLE ))
+    _eff_db=$(( _eff_db / SUB_SAMPLE ))
+  fi
+  if [[ ( "${RUN_RGB:-0}" -eq 1 && "$_eff_rgb" -gt "$_ls_thresh" ) \
+     || ( "${RUN_THERMAL:-0}" -eq 1 && "$_eff_th" -gt "$_ls_thresh" ) \
+     || ( "${RUN_MULTISPECTRAL:-0}" -eq 1 && "$_eff_ms" -gt "$_ls_thresh" ) \
+     || ( "${DO_DBAND:-0}" -eq 1 && "$_eff_db" -gt "$_ls_thresh" ) ]]; then
+    _has_large_sensor=1
+  fi
   # RAPTOR_ODM_PARALELO=0/1 fuerza el modo secuencial de siempre.
   _MAXPAR_FLAG=()
-  [[ -n "${RAPTOR_ODM_PARALELO:-}" ]] && _MAXPAR_FLAG=(--max-paralelo "$RAPTOR_ODM_PARALELO")
+  if [[ -n "${RAPTOR_ODM_PARALELO:-}" ]]; then
+    _MAXPAR_FLAG=(--max-paralelo "$RAPTOR_ODM_PARALELO")
+  elif [[ "$_has_large_sensor" -eq 1 ]]; then
+    _MAXPAR_FLAG=(--max-paralelo 1)
+  fi
   # --shell devuelve las tres cosas en tres líneas: un solo arranque de
   # Python (~0.3 s) en vez de tres.
   {
@@ -2084,11 +2423,16 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
     read -ra ODM_HILOS
     read -ra ODM_HILOS_LIGHT
   } < <(python3 scripts/hardware.py odm-slots "${_MPS[@]}" "${_MAXPAR_FLAG[@]}" --shell)
+  if [[ "$_has_large_sensor" -eq 1 && -z "${RAPTOR_ODM_PARALELO:-}" && "$ODM_SLOTS" -gt 1 ]]; then
+    ODM_SLOTS=1
+  fi
 
   echo "--- Reconstrucciones ODM: ${ODM_ORDEN[*]} ---"
   echo "    preset «${PRESET_TITULO}» → pc-quality=${PC_QUALITY}, feature-quality=${FEAT_QUALITY}, ${MIN_FEATURES} features/foto, sfm=${SFM_ALGORITHM}, hybrid-bundle-adjustment=$([[ "$HYBRID_BA" == "1" ]] && echo sí || echo no)"
   if [[ "$ODM_SLOTS" -gt 1 ]]; then
     echo "    hasta ${ODM_SLOTS} reconstrucciones a la vez (de $(nproc) núcleos y la RAM disponible; RAPTOR_ODM_PARALELO=1 para forzar de a una)"
+  elif [[ "$_has_large_sensor" -eq 1 && -z "${RAPTOR_ODM_PARALELO:-}" ]]; then
+    echo "    de a una (escena grande > ${_ls_thresh} fotos — protección de RAM)"
   else
     echo "    de a una (el reparto de memoria no da para solapar en esta máquina)"
   fi
@@ -2107,7 +2451,7 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
   mkfifo "$_SEM_DIR/tokens"
   exec {SEM_FD}<>"$_SEM_DIR/tokens"
   rm -rf "$_SEM_DIR"   # el fd ya quedó abierto; el archivo en sí no hace falta más
-  for ((_s = 0; _s < ODM_SLOTS; _s++)); do printf '\n' >&"$SEM_FD"; done
+  for ((_s = 0; _s < ODM_SLOTS; _s++)); do printf '%d\n' "$_s" >&"$SEM_FD"; done
 
   # Bandera de fallo compartida por archivo, no por variable: las cadenas de
   # sensor corren en subshells separados, que no pueden ver ni modificar una
@@ -2128,8 +2472,9 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
       # cualquier otro subshell que pregunte por este sensor esperaría ese
       # archivo PARA SIEMPRE. _liberado empieza en 1 (todavía no se agarró
       # ficha) para que _liberar_cupo no libere una ficha que nunca se tomó.
+      _slot_idx=0
       _liberado=1
-      _liberar_cupo() { [[ "$_liberado" -eq 1 ]] && return; _liberado=1; printf '\n' >&"$SEM_FD" 2>/dev/null || true; }
+      _liberar_cupo() { [[ "$_liberado" -eq 1 ]] && return; _liberado=1; printf '%s\n' "$_slot_idx" >&"$SEM_FD" 2>/dev/null || true; }
       _marcar_salida() {
         local _codigo=$?
         _liberar_cupo
@@ -2160,8 +2505,10 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
       # ocupados, no antes: la preparación de arriba ya corrió sin esperar a
       # nadie. _liberar_cupo y su trap ya están instalados desde el principio
       # (ver arriba) — acá solo se marca que HAY algo que liberar.
-      read -u "$SEM_FD"
+      read -u "$SEM_FD" _slot_idx
+      [[ "$_slot_idx" =~ ^[0-9]+$ ]] || _slot_idx=0
       _liberado=0
+      export RAPTOR_ODM_SLOT_IDX="$_slot_idx" RAPTOR_ODM_SLOTS="$ODM_SLOTS"
 
       if [[ -f "$FALLOFLAG" ]]; then
         echo "⏭  ${_label}: se salta — otra reconstrucción de esta misión ya falló"
@@ -2219,6 +2566,12 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
       # reintento inmediato retoma cerca de donde cortó, no repite la
       # reconstrucción entera.
       _odm_proj="$(_odm_proyecto "$_label")"
+      # Congela los argumentos de ODM una sola vez antes del bucle de reintentos
+      # (ya tras _odm_prep) para que una caída transitoria de nvidia-smi entre
+      # intentos no cambie --feature-type ni invalide .raptor_sig purgando opensfm/.
+      _sensor_args_raw="$(_odm_args "$_label")"
+      _sensor_args=()
+      IFS=$' \t\n' read -r -a _sensor_args <<< "${_sensor_args_raw//$'\n'/ }"
       _ODM_REINTENTOS=2
       _odm_intento=1
       _odm_ok=0
@@ -2237,7 +2590,7 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
           export RAPTOR_ODM_ATTEMPT="$_odm_intento"
           export RAPTOR_ODM_RETRY_SIGNAL="$_odm_retry_signal"
           run_odm "$_label" "$_odm_proj" "$_hilos_light" "$_hilos" \
-            $(_odm_args "$_label") "${HYBRID_BA_FLAG[@]}"
+            ${_sensor_args[@]+"${_sensor_args[@]}"} "${HYBRID_BA_FLAG[@]}"
         )
         _odm_last_status=$?
         set -e

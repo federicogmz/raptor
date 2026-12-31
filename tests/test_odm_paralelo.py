@@ -54,9 +54,9 @@ class TestOdmSlots:
     def test_reparte_el_presupuesto_no_lo_duplica(self, maquina):
         """Lo que este módulo existe para evitar: dos proyectos pidiendo cada
         uno lo que pedirían solos."""
-        maquina(20, 20480)
-        solo = odm_slots([MS_MP])["hilos"][0]
-        juntos = odm_slots([MS_MP, MS_MP])
+        maquina(64, 96 * 1024)
+        solo = odm_slots([RGB_MP])["hilos"][0]
+        juntos = odm_slots([RGB_MP, RGB_MP])
 
         assert juntos["slots"] == 2
         assert sum(juntos["hilos"]) <= solo + 1, (
@@ -71,15 +71,43 @@ class TestOdmSlots:
         maquina(20, 20480)
         assert odm_slots([RGB_MP, MS_MP])["slots"] == 1
 
-    def test_en_una_maquina_grande_si_solapa(self, maquina):
+    def test_en_64gb_y_72gb_no_solapa_rgb_y_termico_en_modo_auto(self, maquina, monkeypatch):
+        """En máquinas de <= 72 GB RAM libres (p. ej. 64 GB reales con GPU),
+        modo auto fuerza slots=1 para evitar OOM al correr RGB + térmico juntos."""
+        monkeypatch.setattr(hardware, "_gpu_dense_offload", lambda: True)
+        maquina(16, 60 * 1024)
+        assert odm_slots([RGB_MP, TERMICO_MP])["slots"] == 1
+        maquina(32, 72 * 1024)
+        assert odm_slots([RGB_MP, TERMICO_MP])["slots"] == 1
+
+    def test_en_96gb_y_256gb_si_solapa_en_modo_auto(self, maquina):
         """Nada de esto puede ser un número fijo: en un servidor con RAM de
-        sobra los mismos proyectos tienen que solaparse."""
+        sobra (> 72 GB libres) los mismos proyectos tienen que solaparse."""
+        maquina(32, 96 * 1024)
+        assert odm_slots([RGB_MP, TERMICO_MP])["slots"] == 2
         maquina(64, 256 * 1024)
         assert odm_slots([RGB_MP, MS_MP])["slots"] == 2
 
+    def test_max_paralelo_explicito_permite_forzar_si_cabe_en_ram(self, maquina):
+        """RAPTOR_ODM_PARALELO=2 explícito permite solapar por debajo de 72 GB
+        siempre que la cuenta memory-aware mantenga MIN_HILOS_POR_PROYECTO."""
+        maquina(20, 20480)
+        assert odm_slots([MS_MP, MS_MP])["slots"] == 1
+        assert odm_slots([MS_MP, MS_MP], max_paralelo=2)["slots"] == 2
+
+    def test_hilos_fase2_no_se_inflan_por_gpu_dense_ram_factor(self, maquina, monkeypatch):
+        """Fase 2 ejecuta etapas 100% CPU (odm_meshing, mvs_texturing, odm_dem):
+        odm_slots() no debe duplicar hilos por GPU_DENSE_RAM_FACTOR=0.5."""
+        maquina(16, 56 * 1024)
+        monkeypatch.setattr(hardware, "_gpu_dense_offload", lambda: False)
+        sin_gpu = odm_slots([RGB_MP])["hilos"]
+        monkeypatch.setattr(hardware, "_gpu_dense_offload", lambda: True)
+        con_gpu = odm_slots([RGB_MP])["hilos"]
+        assert con_gpu == sin_gpu
+
     def test_nunca_por_debajo_del_minimo_util(self, maquina):
         maquina(20, 20480)
-        r = odm_slots([MS_MP, MS_MP, TERMICO_MP])
+        r = odm_slots([MS_MP, MS_MP, TERMICO_MP], max_paralelo=2)
         for h in r["hilos"][: r["slots"]]:
             assert h >= MIN_HILOS_POR_PROYECTO
 
@@ -90,7 +118,7 @@ class TestOdmSlots:
         coordinar que ya causó un cuelgue."""
         maquina(20, 20480)
         solo = odm_slots([MS_MP])["hilos_light"][0]
-        juntos = odm_slots([MS_MP, MS_MP])
+        juntos = odm_slots([MS_MP, MS_MP], max_paralelo=2)
         assert juntos["slots"] == 2
         assert sum(juntos["hilos_light"]) <= solo + 1
 
@@ -208,6 +236,86 @@ RUN_RGB=1
         assert "--fast-orthophoto" not in self._args_ms(fast=0)
         # --dsm se sigue pidiendo en los dos casos (sale de la dispersa).
         assert "--dsm" in self._args_ms(fast=1)
+
+
+class TestB1OdmArgsPopsiftSkip3dYTermico:
+    """Hardening B1 en _odm_args(): --skip-3dmodel default + opt-in 3D con
+    techo --mesh-size 200000, PopSift GPU (--feature-type sift), --matcher-type flann
+    y tuning LWIR para térmico no-táctico."""
+
+    def _eval(self, sensor, extra_vars=""):
+        guion = (
+            f"""
+set -uo pipefail
+PRESET_NOMBRE=cartografico
+FEAT_QUALITY=high; ODM_RES_CM=4; MIN_FEATURES=8000; MATCHER_NEIGHBORS=12
+PC_QUALITY=medium; SFM_ALGORITHM=incremental
+FAST_ORTHOPHOTO_RGB=0; FAST_ORTHOPHOTO_THERMAL=0
+{extra_vars}
+"""
+            + _bloque_odm_args()
+            + f"\n_odm_args {sensor}\n"
+        )
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return " ".join(r.stdout.split())
+
+    def test_rgb_y_ms_gpu_popsift_flann_y_skip_3dmodel_por_defecto(self):
+        rgb_gpu = self._eval("rgb", "GPU_DISPONIBLE=1")
+        assert "--feature-type sift" in rgb_gpu
+        assert "--matcher-type flann" in rgb_gpu
+        assert "--skip-3dmodel" in rgb_gpu
+        assert "--mesh-size" not in rgb_gpu
+
+        rgb_cpu = self._eval("rgb", "GPU_DISPONIBLE=0")
+        assert "--feature-type" not in rgb_cpu
+        assert "--matcher-type flann" in rgb_cpu
+        assert "--skip-3dmodel" in rgb_cpu
+
+        rgb_ovr = self._eval("rgb", "GPU_DISPONIBLE=1; RAPTOR_FEATURE_TYPE=dspsift")
+        assert "--feature-type dspsift" in rgb_ovr
+
+        ms_gpu = self._eval("multispectral", "GPU_DISPONIBLE=1")
+        assert "--feature-type sift" in ms_gpu
+        assert "--matcher-type flann" in ms_gpu
+        assert "--skip-3dmodel" in ms_gpu
+
+    def test_opt_in_3d_aplica_techo_mesh_size_200000_sin_pisar_tactico(self):
+        rgb_3d = self._eval("rgb", "GPU_DISPONIBLE=0; RAPTOR_BUILD_3DMODEL=1")
+        assert "--skip-3dmodel" not in rgb_3d
+        assert "--mesh-size 200000" in rgb_3d
+
+        tactico_3d = self._eval(
+            "rgb", "PRESET_NOMBRE=tactico; FAST_ORTHOPHOTO_RGB=1; GPU_DISPONIBLE=0; RAPTOR_BUILD_3DMODEL=1"
+        )
+        assert "--skip-3dmodel" not in tactico_3d
+        assert "--mesh-size 20000" in tactico_3d
+        assert "--mesh-size 200000" not in tactico_3d
+
+    def test_termico_lwir_sift_ultra_18000_16_solo_en_no_tactico(self):
+        th_cart = self._eval("thermal", "GPU_DISPONIBLE=0; FAST_ORTHOPHOTO_THERMAL=0")
+        assert "--feature-type sift" in th_cart
+        assert "--matcher-type flann" in th_cart
+        assert "--pc-quality ultra" in th_cart
+        assert "--min-num-features 18000" in th_cart
+        assert "--matcher-neighbors 16" in th_cart
+        assert "--radiometric-calibration camera" in th_cart
+        assert "--texturing-skip-global-seam-leveling" in th_cart
+        assert "--skip-3dmodel" in th_cart
+
+        # Táctico no infla innecesariamente
+        th_tac = self._eval(
+            "thermal",
+            "PRESET_NOMBRE=tactico; PC_QUALITY=low; MIN_FEATURES=3000; MATCHER_NEIGHBORS=4; FAST_ORTHOPHOTO_THERMAL=1",
+        )
+        assert "--feature-type sift" in th_tac
+        assert "--pc-quality low" in th_tac
+        assert "--min-num-features 3000" in th_tac
+        assert "--matcher-neighbors 4" in th_tac
+
+        # Respeta override RAPTOR_THERMAL_FEATURE_TYPE
+        th_ovr = self._eval("thermal", "RAPTOR_THERMAL_FEATURE_TYPE=dspsift")
+        assert "--feature-type dspsift" in th_ovr
 
 
 def _bloque_odm_mp():
@@ -505,6 +613,43 @@ run_odm() {{
         a, b = ev["multispectral"], ev["dband"]
         assert a["INICIO"] < b["FIN"] and b["INICIO"] < a["FIN"], f"con 2 slots tenían que solaparse: {ev}"
 
+    def test_escena_grande_fuerza_slots_1_en_entrypoint(self, tmp_path):
+        """Si algún sensor activo supera RAPTOR_LARGE_SCENE_PHOTOS, entrypoint.sh
+        fuerza slots=1 incluso si hardware.py devolviera 2."""
+        guion = (
+            STUBS_COMUNES
+            + f"""
+cd "{tmp_path}"
+mkdir -p outputs/logs scripts
+RUN_RGB=1; RUN_THERMAL=1; RUN_MULTISPECTRAL=0; DO_DBAND=0
+RGB_COUNT=1200; TH_COUNT=400
+RAPTOR_LARGE_SCENE_PHOTOS=1000
+make() {{ return 0; }}
+python3() {{
+  if [[ "$1" == "scripts/hardware.py" ]]; then
+    echo "HW_ARGS:$*" >> hw_calls.txt
+    printf '2\\n4 4\\n8 8\\n'
+    return 0
+  fi
+  if [[ "$1" == scripts/export_* || "$1" == scripts/notify_* ]]; then return 0; fi
+  command python3 "$@"
+}}
+run_odm() {{
+  echo "INICIO $1 $(date +%s%N)" >> traza.txt
+  sleep 0.25
+  echo "FIN $1 $(date +%s%N)" >> traza.txt
+}}
+"""
+            + _bloque_despacho()
+            + '\n_wait_sensor rgb; _wait_sensor thermal; echo "SALIDA=$?"\n'
+        )
+        r = subprocess.run(["bash", "-c", guion], capture_output=True, text=True, timeout=30, cwd=str(tmp_path))
+        assert "SALIDA=0" in r.stdout, r.stdout + r.stderr
+        assert "--max-paralelo 1" in (tmp_path / "hw_calls.txt").read_text(encoding="utf-8")
+        assert "escena grande > 1000 fotos" in r.stdout
+        ev = self._intervalos(tmp_path)
+        assert ev["thermal"]["INICIO"] >= ev["rgb"]["FIN"] or ev["rgb"]["INICIO"] >= ev["thermal"]["FIN"], ev
+
     def test_lanza_el_recorte_y_la_exportacion_de_cada_sensor_al_terminar(self, tmp_path):
         r = self._correr(tmp_path, ["RUN_MULTISPECTRAL", "DO_DBAND"], slots=2)
         assert "SALIDA=0" in r.stdout, r.stdout + r.stderr
@@ -570,3 +715,53 @@ run_odm() {{ echo "CORRIO $1" >> traza2.txt; exit 7; }}
         )
         corridas = (tmp_path / "traza2.txt").read_text().splitlines()
         assert len(corridas) == 2, corridas
+
+
+class TestMemAvailableCgroup:
+    """mem_available_mb() debe respetar cuotas cgroup Docker (--memory /
+    RAPTOR_DOCKER_MEMORY) tanto en cgroup v2 como fallback cgroup v1."""
+
+    def test_mem_available_mb_respeta_cgroup_v2_menor_que_proc_meminfo(self, tmp_path, monkeypatch):
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text("MemTotal:       131072000 kB\nMemAvailable:   65536000 kB\n", encoding="utf-8")
+        cg_root = tmp_path / "cgroup_v2"
+        cg_root.mkdir()
+        # 16 GiB max - 2 GiB current = 14 GiB = 14336 MiB (< 64000 MiB de /proc/meminfo)
+        (cg_root / "memory.max").write_text(str(16 * 1024**3) + "\n", encoding="utf-8")
+        (cg_root / "memory.current").write_text(str(2 * 1024**3) + "\n", encoding="utf-8")
+
+        monkeypatch.setattr(hardware, "_PROC_MEMINFO", str(meminfo))
+        monkeypatch.setattr(hardware, "_CGROUP_ROOT", str(cg_root))
+
+        assert hardware.mem_available_mb() == 14336
+
+        # Si el límite cgroup v2 es mayor que /proc/meminfo, gana /proc/meminfo
+        (cg_root / "memory.max").write_text(str(128 * 1024**3) + "\n", encoding="utf-8")
+        assert hardware.mem_available_mb() == 64000
+
+        # Si memory.max es "max" (sin cuota), conserva comportamiento /proc/meminfo
+        (cg_root / "memory.max").write_text("max\n", encoding="utf-8")
+        assert hardware.mem_available_mb() == 64000
+
+        # Si current >= max, se acota a 0 (nunca negativo ni None)
+        (cg_root / "memory.max").write_text(str(4 * 1024**3) + "\n", encoding="utf-8")
+        (cg_root / "memory.current").write_text(str(5 * 1024**3) + "\n", encoding="utf-8")
+        assert hardware.mem_available_mb() == 0
+
+    def test_mem_available_mb_fallback_cgroup_v1_e_ignora_limite_no_acotado(self, tmp_path, monkeypatch):
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text("MemAvailable:   65536000 kB\n", encoding="utf-8")
+        cg_root = tmp_path / "cgroup_v1"
+        (cg_root / "memory").mkdir(parents=True)
+        # 8 GiB limit - 1 GiB usage = 7168 MiB
+        (cg_root / "memory" / "memory.limit_in_bytes").write_text(str(8 * 1024**3) + "\n", encoding="utf-8")
+        (cg_root / "memory" / "memory.usage_in_bytes").write_text(str(1 * 1024**3) + "\n", encoding="utf-8")
+
+        monkeypatch.setattr(hardware, "_PROC_MEMINFO", str(meminfo))
+        monkeypatch.setattr(hardware, "_CGROUP_ROOT", str(cg_root))
+
+        assert hardware.mem_available_mb() == 7168
+
+        # Límite enorme no acotado (>= 1 << 60) se ignora y devuelve /proc/meminfo
+        (cg_root / "memory" / "memory.limit_in_bytes").write_text(str(1 << 62) + "\n", encoding="utf-8")
+        assert hardware.mem_available_mb() == 64000

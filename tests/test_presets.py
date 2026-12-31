@@ -21,6 +21,7 @@ class TestPresets:
     def test_cartografico_y_forense_son_3d(self):
         c = HW.preset("cartografico")
         assert c["sfm_algorithm"] == "incremental"
+        assert c["matcher_neighbors"] == 12
 
         f = HW.preset("forense")
         assert f["sfm_algorithm"] == "incremental"

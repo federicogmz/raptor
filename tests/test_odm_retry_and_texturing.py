@@ -725,7 +725,7 @@ _odm_invocar() {
         assert (proj_big / "odm_orthophoto" / "odm_orthophoto.tif").is_file()
         assert (proj_big / ".raptor_odm_ok").is_file()
 
-        # Escena normal (<= 1000 fotos): flujo 2-fases sin --skip-3dmodel ni sub-fases 2a/2b/2c
+        # Escena normal (<= 1000 fotos): flujo 2-fases (sin 2a/2b/2c), pasa --skip-3dmodel por defecto (B1)
         (tmp_path / "calls.log").unlink()
         proj_small = _preparar_proyecto(tmp_path, name="small_odm", n_imgs=5)
         assert proj_small.is_dir()
@@ -736,7 +736,7 @@ _odm_invocar() {
         assert "--end-with opensfm" in calls_small[0]
         assert "--rerun-from openmvs" in calls_small[1]
         assert "--end-with odm_meshing" not in calls_small[1]
-        assert "--skip-3dmodel" not in calls_small[1]
+        assert "--skip-3dmodel" in calls_small[1]
 
     def test_retry_signal_143_reduce_tex_conc_de_2_a_1_y_acota_a_heavy_conc(self, tmp_path):
         """RAPTOR_ODM_RETRY_SIGNAL=143 reduce tex_conc de 2 a 1 (y acota tex_conc <= heavy_conc
@@ -799,6 +799,8 @@ class TestTexturingConcurrencyHardware:
         monkeypatch.setattr(hardware, "cpu_count", lambda: 16)
         assert hardware.texturing_concurrency(12.3, 400, ram_gb=32, base_conc=4) == 4
         assert hardware.texturing_concurrency(12.3, 1000, ram_gb=32, base_conc=4) == 4
+        # Si base_conc vino inflado por GPU_DENSE_RAM_FACTOR (8 vs 4 CPU-only en 32 GB), lo acota a 4
+        assert hardware.texturing_concurrency(12.3, 400, ram_gb=32, base_conc=8) == 4
 
     def test_1200_fotos_segun_ram_y_resolucion(self, monkeypatch):
         monkeypatch.delenv("RAPTOR_TEXTURING_CONCURRENCY", raising=False)
@@ -1582,3 +1584,560 @@ _odm_invocar() {{
         assert (proj / "odm_georeferencing" / "odm_georeferenced_model.laz").read_bytes() == b"VALID_LAZ_BINARY"
         assert (proj / "odm_dem" / "dsm.tif").read_bytes() == b"VALID_DEM_TIF_DATA"
         assert (proj / ".raptor_odm_ok").is_file()
+
+
+class TestB1Build3dTasksetAndSafeSplit:
+    """Tests unitarios específicos de hardening B1:
+    - Opt-in 3D + techo --mesh-size 200000 + armonización RAPTOR_SKIP_3DMODEL_LARGE_SCENE.
+    - Contención real de texrecon.cpp:59 vía taskset + OMP/OPENBLAS/MKL en _odm_invocar.
+    - --split / --split-overlap en pasada única sin GCP, desactivación fail-safe ante GCP
+      y compatibilidad intacta con 57fd410 (2a/2b/2c y resume) cuando --split está inactivo.
+    """
+
+    def test_opt_in_3d_y_armonizacion_con_large_scene_y_use_3dmesh(self, tmp_path):
+        stub = r"""
+_odm_invocar() {
+  local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
+  local p="processing/$name"
+  echo "$name|$conc|$resume|$*" >> calls.log
+  mkdir -p "$p/opensfm/undistorted/images" "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
+  echo '{}' > "$p/opensfm/reconstruction.json"
+  echo "tracks_line_ok_12345" > "$p/opensfm/tracks.csv"
+  echo "u" > "$p/opensfm/undistorted/images/DJI_00001.JPG"
+  echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
+  echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
+  echo 'dsm' > "$p/odm_dem/dsm.tif"
+  return 0
+}
+"""
+        # 1) Escena normal + RAPTOR_BUILD_3DMODEL=1 -> sin --skip-3dmodel y con techo --mesh-size 200000
+        _preparar_proyecto(tmp_path, name="s3d_odm", n_imgs=4)
+        r1 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb s3d_odm 8 4 --dsm\n",
+            env_extra={"RAPTOR_BUILD_3DMODEL": "1"},
+        )
+        assert r1.returncode == 0, r1.stdout + r1.stderr
+        calls1 = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls1) == 2
+        assert "--skip-3dmodel" not in calls1[1]
+        assert "--mesh-size 200000" in calls1[1]
+
+        # 2) Escena grande + RAPTOR_BUILD_3DMODEL=1 + default RAPTOR_SKIP_3DMODEL_LARGE_SCENE=1 -> protegida
+        (tmp_path / "calls.log").unlink()
+        proj_big = _preparar_proyecto(tmp_path, name="big3d_odm", n_imgs=0)
+        _crear_fotos(proj_big, 15)
+        r2 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb big3d_odm 8 4 --dsm\n",
+            env_extra={"RAPTOR_LARGE_SCENE_PHOTOS": "10", "RAPTOR_BUILD_3DMODEL": "1"},
+        )
+        assert r2.returncode == 0, r2.stdout + r2.stderr
+        calls2 = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls2) == 4
+        assert all("--skip-3dmodel" in c for c in calls2[1:])
+
+        # 3) Escena grande + RAPTOR_BUILD_3DMODEL=1 + RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0 -> 3D con techo 200000
+        (tmp_path / "calls.log").unlink()
+        r3 = _correr_bash(
+            tmp_path,
+            stub + "\nRAPTOR_FORCE_ODM=1 run_odm rgb big3d_odm 8 4 --dsm\n",
+            env_extra={
+                "RAPTOR_LARGE_SCENE_PHOTOS": "10",
+                "RAPTOR_BUILD_3DMODEL": "1",
+                "RAPTOR_SKIP_3DMODEL_LARGE_SCENE": "0",
+            },
+        )
+        assert r3.returncode == 0, r3.stdout + r3.stderr
+        calls3 = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls3) == 4
+        assert all("--skip-3dmodel" not in c and "--mesh-size 200000" in c for c in calls3[1:])
+
+        # 4) --use-3dmesh en args solicita 3D + techo --mesh-size 200000 sin duplicar si ya se pasó
+        (tmp_path / "calls.log").unlink()
+        r4 = _correr_bash(
+            tmp_path,
+            stub + "\nRAPTOR_FORCE_ODM=1 run_odm rgb s3d_odm 8 4 --dsm --use-3dmesh\n",
+        )
+        assert r4.returncode == 0, r4.stdout + r4.stderr
+        calls4 = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert "--skip-3dmodel" not in calls4[1]
+        assert "--mesh-size 200000" in calls4[1]
+
+    def test_odm_invocar_acota_omp_openblas_mkl_y_taskset_con_fallback(self, tmp_path):
+        src = ENTRYPOINT.read_text(encoding="utf-8")
+        fn_ts = _extraer_funcion(src, "_odm_taskset_cpus")
+        fn_inv = _extraer_funcion(src, "_odm_invocar")
+        probe_out = tmp_path / "probe.txt"
+        script = tmp_path / "test_inv.sh"
+        script.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+cd "{tmp_path}"
+mkdir -p outputs/logs
+{fn_ts}
+{fn_inv}
+cd() {{ [[ "$1" == "/code" ]] && return 0; builtin cd "$@"; }}
+python3() {{
+  if [[ "$1" == "run.py" ]]; then
+    local aff
+    aff="$(command python3 -c 'import os; print(len(os.sched_getaffinity(0)))')"
+    echo "ENV:$OMP_NUM_THREADS|$OPENBLAS_NUM_THREADS|$MKL_NUM_THREADS|AFF=$aff" > "{probe_out}"
+    return 0
+  fi
+  cat >/dev/null
+}}
+_odm_invocar rgb_odm 1 outputs/logs/odm_rgb.log rgb mvs_texturing --dsm
+""",
+            encoding="utf-8",
+        )
+        r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, r.stdout + r.stderr
+        out = probe_out.read_text(encoding="utf-8").strip()
+        assert out.startswith("ENV:1|1|1|AFF="), out
+        if os.path.exists("/usr/bin/taskset"):
+            assert out == "ENV:1|1|1|AFF=1", out
+
+        # Fallback silencioso si taskset falla (simula cgroup/seccomp restringido)
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        fake_ts = fake_bin / "taskset"
+        fake_ts.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        fake_ts.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        r_fb = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=15)
+        assert r_fb.returncode == 0, r_fb.stdout + r_fb.stderr
+
+    def test_split_activo_en_escena_grande_sin_gcp_corre_pasada_unica(self, tmp_path):
+        """(a) Con RAPTOR_ODM_SPLIT > 0 y photo_count > split sin GCP:
+        pasada única a heavy_conc con --split, --split-overlap, --skip-3dmodel
+        y --merge-skip-blending (si se pide), SIN --end-with opensfm ni --rerun-from."""
+        proj = _preparar_proyecto(tmp_path, name="split_odm", n_imgs=0)
+        _crear_fotos(proj, 25)
+        stub = r"""
+_odm_invocar() {
+  local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
+  local p="processing/$name"
+  echo "$name|$conc|$resume|$*" >> calls.log
+  mkdir -p "$p/opensfm" "$p/submodels/submodel_0000" "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
+  : > "$p/opensfm/split_done.txt"
+  echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
+  echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
+  echo 'dsm' > "$p/odm_dem/dsm.tif"
+  return 0
+}
+"""
+        r = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb split_odm 8 4 --dsm\n",
+            env_extra={
+                "RAPTOR_ODM_SPLIT": "20",
+                "RAPTOR_ODM_SPLIT_OVERLAP": "180",
+                "RAPTOR_MERGE_SKIP_BLENDING": "1",
+            },
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        calls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls) == 1, calls
+        call = calls[0]
+        assert call.startswith("split_odm|4||"), call
+        assert "--split 20 --split-overlap 180" in call
+        assert "--merge-skip-blending" in call
+        assert "--skip-3dmodel" in call
+        assert "--end-with" not in call
+        assert "--rerun-from" not in call
+        assert not (proj / "submodels").exists(), "submodels/ debe limpiarse en _odm_cleanup_intermediates"
+        assert (proj / ".raptor_odm_ok").is_file()
+        assert "opensfm/reconstruction.json" in r.stdout
+        assert "trim_low_overlap_edges" in r.stdout
+        assert "compute_flight_quality" in r.stdout
+        log_txt = (tmp_path / "outputs" / "logs" / "odm_rgb.log").read_text(encoding="utf-8")
+        assert "opensfm/reconstruction.json" in log_txt
+
+        # Reuso inmediato tras split exitoso (reconoce split_done.txt)
+        (tmp_path / "calls.log").unlink()
+        r_reuse = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb split_odm 8 4 --dsm\n",
+            env_extra={
+                "RAPTOR_ODM_SPLIT": "20",
+                "RAPTOR_ODM_SPLIT_OVERLAP": "180",
+                "RAPTOR_MERGE_SKIP_BLENDING": "1",
+            },
+        )
+        assert r_reuse.returncode == 0, r_reuse.stdout + r_reuse.stderr
+        assert not (tmp_path / "calls.log").exists()
+        assert (tmp_path / "outputs" / "logs" / ".reusado_rgb").is_file()
+
+    def test_split_se_desactiva_automaticamente_con_gcp_y_respeta_57fd410(self, tmp_path):
+        """(b) Con has_gcp == 1 y RAPTOR_ODM_SPLIT > 0: guarda fail-safe desactiva
+        --split automáticamente con advertencia de splitmerge.py y corre 2a/2b/2c + GCP.
+        (c) Con RAPTOR_ODM_SPLIT_ALLOW_GCP=1 explícito, permite --split en pasada única."""
+        proj = _preparar_proyecto(tmp_path, name="gcp_split_odm", n_imgs=0)
+        _crear_fotos(proj, 25)
+        (proj / "gcp_list.txt").write_text(
+            "EPSG:32618\n466000 708900 1500 10 20 DJI_00001.JPG P1\n",
+            encoding="utf-8",
+        )
+        stub = r"""
+_odm_invocar() {
+  local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
+  local p="processing/$name"
+  echo "$name|$conc|$resume|$*" >> calls.log
+  mkdir -p "$p/opensfm/undistorted/images" "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
+  echo '{}' > "$p/opensfm/reconstruction.json"
+  echo "tracks_line_ok_12345" > "$p/opensfm/tracks.csv"
+  echo "u" > "$p/opensfm/undistorted/images/DJI_00001.JPG"
+  echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
+  echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
+  echo 'dsm' > "$p/odm_dem/dsm.tif"
+  return 0
+}
+"""
+        r_safe = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb gcp_split_odm 8 4 --dsm --skip-report\n",
+            env_extra={
+                "RAPTOR_LARGE_SCENE_PHOTOS": "10",
+                "RAPTOR_TEXTURING_CONCURRENCY": "1",
+                "RAPTOR_ODM_SPLIT": "20",
+            },
+        )
+        assert r_safe.returncode == 0, r_safe.stdout + r_safe.stderr
+        assert "splitmerge.py" in r_safe.stdout and "desactivado automáticamente" in r_safe.stdout
+        calls_safe = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls_safe) == 4, calls_safe
+        assert all("--split" not in c for c in calls_safe)
+        assert "--end-with opensfm" in calls_safe[0]
+        assert "--rerun-from openmvs" in calls_safe[1] and "--end-with odm_meshing" in calls_safe[1]
+        assert "--rerun-from mvs_texturing" in calls_safe[2] and "--end-with mvs_texturing" in calls_safe[2]
+        assert "--rerun-from odm_georeferencing" in calls_safe[3]
+
+        # Escape hatch explícito: RAPTOR_ODM_SPLIT_ALLOW_GCP=1
+        (tmp_path / "calls.log").unlink()
+        r_allow = _correr_bash(
+            tmp_path,
+            stub + "\nRAPTOR_FORCE_ODM=1 run_odm rgb gcp_split_odm 8 4 --dsm --skip-report\n",
+            env_extra={
+                "RAPTOR_LARGE_SCENE_PHOTOS": "10",
+                "RAPTOR_ODM_SPLIT": "20",
+                "RAPTOR_ODM_SPLIT_ALLOW_GCP": "1",
+            },
+        )
+        assert r_allow.returncode == 0, r_allow.stdout + r_allow.stderr
+        calls_allow = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls_allow) == 1, calls_allow
+        assert "--split 20 --split-overlap 150" in calls_allow[0]
+        assert "--gcp" in calls_allow[0]
+        assert "--end-with" not in calls_allow[0]
+        assert "--rerun-from" not in calls_allow[0]
+
+    def test_odm_taskset_cpus_respeta_cpuset_parcial_cores_fisicos_y_slots_disjuntos(self, tmp_path):
+        """_odm_taskset_cpus() debe elegir solo CPUs dentro de la afinidad real
+        (--cpuset-cpus=2-9), priorizar 1 hilo por core físico sobre hermanos HT y
+        asignar rangos disjuntos por slot cuando slots > 1."""
+        if not os.path.exists("/usr/bin/taskset") and not os.path.exists("/bin/taskset"):
+            pytest.skip("taskset no disponible en este entorno")
+        avail_cpus = sorted(os.sched_getaffinity(0))
+        if not set(range(2, 10)).issubset(avail_cpus):
+            pytest.skip(f"Se requieren CPUs 2-9 disponibles para cpuset parcial (disponibles: {avail_cpus})")
+
+        src = ENTRYPOINT.read_text(encoding="utf-8")
+        fn_ts = _extraer_funcion(src, "_odm_taskset_cpus")
+        fn_inv = _extraer_funcion(src, "_odm_invocar")
+
+        def _make_topo(root: Path, mapping: dict[int, tuple[int, int]]) -> Path:
+            for cpu, (pkg, core) in mapping.items():
+                tdir = root / f"cpu{cpu}" / "topology"
+                tdir.mkdir(parents=True, exist_ok=True)
+                (tdir / "physical_package_id").write_text(f"{pkg}\n", encoding="utf-8")
+                (tdir / "core_id").write_text(f"{core}\n", encoding="utf-8")
+            return root
+
+        # Layout 1: pares HT contiguos (2,3)->core 1, (4,5)->core 2, (6,7)->core 3, (8,9)->core 4
+        topo_paired = _make_topo(
+            tmp_path / "topo_paired",
+            {2: (0, 1), 3: (0, 1), 4: (0, 2), 5: (0, 2), 6: (0, 3), 7: (0, 3), 8: (0, 4), 9: (0, 4)},
+        )
+        # Layout 2: hermanos HT separados (2,6)->core 10, (3,7)->core 11, (4,8)->core 12, (5,9)->core 13
+        topo_split = _make_topo(
+            tmp_path / "topo_split",
+            {2: (0, 10), 6: (0, 10), 3: (0, 11), 7: (0, 11), 4: (0, 12), 8: (0, 12), 5: (0, 13), 9: (0, 13)},
+        )
+
+        script = tmp_path / "test_ts.sh"
+        script.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+{fn_ts}
+printf 'paired_4=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}" _odm_taskset_cpus 4 0 1)"
+printf 'paired_6=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}" _odm_taskset_cpus 6 0 1)"
+printf 'split_4=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_split}" _odm_taskset_cpus 4 0 1)"
+printf 'slot0_4=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}" _odm_taskset_cpus 4 0 2)"
+printf 'slot1_4=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}" _odm_taskset_cpus 4 1 2)"
+printf 'slot0_2=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}" _odm_taskset_cpus 2 0 2)"
+printf 'slot1_2=%s\\n' "$(RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}" _odm_taskset_cpus 2 1 2)"
+""",
+            encoding="utf-8",
+        )
+        r = subprocess.run(["taskset", "-c", "2-9", "bash", str(script)], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, r.stdout + r.stderr
+        vals = dict(line.split("=", 1) for line in r.stdout.strip().splitlines())
+
+        assert vals["paired_4"] == "2,4,6,8", vals
+        assert vals["paired_6"] == "2,4,6,8,3,5", vals
+        assert vals["split_4"] == "2,3,4,5", vals
+
+        s0_4 = {int(x) for x in vals["slot0_4"].split(",")}
+        s1_4 = {int(x) for x in vals["slot1_4"].split(",")}
+        assert s0_4.issubset(set(range(2, 10))) and len(s0_4) == 4
+        assert s1_4.issubset(set(range(2, 10))) and len(s1_4) == 4
+        assert s0_4.isdisjoint(s1_4), f"slots=2 no pueden solaparse: {s0_4} vs {s1_4}"
+        assert s0_4 | s1_4 == set(range(2, 10))
+
+        s0_2 = {int(x) for x in vals["slot0_2"].split(",")}
+        s1_2 = {int(x) for x in vals["slot1_2"].split(",")}
+        assert s0_2 == {2, 6} and s1_2 == {4, 8}, vals
+
+        # Verifica afinidad real recibida por _odm_invocar en 2 slots paralelos dentro de 2-9
+        inv_script = tmp_path / "test_inv_slots.sh"
+        inv_script.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+cd "{tmp_path}"
+mkdir -p outputs/logs
+{fn_ts}
+{fn_inv}
+cd() {{ [[ "$1" == "/code" ]] && return 0; builtin cd "$@"; }}
+python3() {{
+  if [[ "$1" == "run.py" ]]; then
+    command python3 -c 'import os; print(",".join(str(c) for c in sorted(os.sched_getaffinity(0))))' >> "{tmp_path}/slot_affs.txt"
+    return 0
+  fi
+  cat >/dev/null
+}}
+export RAPTOR_CPU_TOPOLOGY_DIR="{topo_paired}"
+RAPTOR_ODM_SLOTS=2 RAPTOR_ODM_SLOT_IDX=0 _odm_invocar rgb_odm 2 outputs/logs/odm_rgb.log rgb "" --dsm
+RAPTOR_ODM_SLOTS=2 RAPTOR_ODM_SLOT_IDX=1 _odm_invocar th_odm 2 outputs/logs/odm_th.log thermal "" --dsm
+""",
+            encoding="utf-8",
+        )
+        r_inv = subprocess.run(
+            ["taskset", "-c", "2-9", "bash", str(inv_script)], capture_output=True, text=True, timeout=15
+        )
+        assert r_inv.returncode == 0, r_inv.stdout + r_inv.stderr
+        aff_lines = (tmp_path / "slot_affs.txt").read_text(encoding="utf-8").strip().splitlines()
+        assert len(aff_lines) == 2, aff_lines
+        a0 = {int(x) for x in aff_lines[0].split(",")}
+        a1 = {int(x) for x in aff_lines[1].split(",")}
+        assert a0 == {2, 6} and a1 == {4, 8}, aff_lines
+
+    def test_reintento_congela_odm_args_ante_caida_transitoria_nvidia_smi(self, tmp_path):
+        """_odm_args se evalúa una sola vez antes del while de reintentos: si
+        nvidia-smi falla transitoriamente durante el intento 2, los args/firma
+        permanecen idénticos (--feature-type sift) y opensfm/ NO se purga."""
+        proj = _preparar_proyecto(tmp_path)
+        fake_bin = tmp_path / "fake_gpu_bin"
+        fake_bin.mkdir()
+        smi_count = tmp_path / "nvidia_smi_calls.txt"
+        fake_smi = fake_bin / "nvidia-smi"
+        fake_smi.write_text(
+            f"""#!/usr/bin/env bash
+echo 1 >> "{smi_count}"
+n="$(wc -l < "{smi_count}" | tr -d '[:space:]')"
+if [[ "$n" -eq 1 ]]; then
+  echo "GPU 0: Fake NVIDIA"
+  exit 0
+fi
+exit 1
+""",
+            encoding="utf-8",
+        )
+        fake_smi.chmod(0o755)
+
+        stub = r"""
+_odm_invocar() {
+  local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
+  local p="processing/$name"
+  echo "${RAPTOR_ODM_ATTEMPT:-1}|$resume|$*" >> calls.log
+  if [[ "$resume" == "" ]]; then
+    mkdir -p "$p/opensfm/undistorted/images"
+    echo '[{"shots": {}}]' > "$p/opensfm/reconstruction.json"
+    echo "tracks_line_ok_12345" > "$p/opensfm/tracks.csv"
+    echo "u" > "$p/opensfm/undistorted/images/DJI_0001.JPG"
+    echo "intact_phase1" > "$p/opensfm/canary.txt"
+    echo "[INFO]    Finished opensfm stage" >> "$logfile"
+    return 0
+  fi
+  if [[ "${RAPTOR_ODM_ATTEMPT:-1}" == "1" ]]; then
+    echo "[INFO]    Running openmvs stage" >> "$logfile"
+    return 1
+  fi
+  [[ -f "$p/opensfm/canary.txt" ]] || { echo "OPENSFM_PURGED_ON_RETRY" >&2; return 88; }
+  mkdir -p "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
+  echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
+  echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
+  echo 'dsm' > "$p/odm_dem/dsm.tif"
+  return 0
+}
+"""
+        env_extra = {
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "GPU_DISPONIBLE": "",
+            "RAPTOR_GPU_AVAILABLE": "",
+            "ODM_NO_GPU": "",
+        }
+        r = _correr_despacho_real(tmp_path, stub, env_extra=env_extra)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "SENSOR_RGB_STATUS=0" in r.stdout, r.stdout + r.stderr
+        calls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        # Intento 1: Fase 1 (opensfm) + Fase 2 (openmvs, falla). Intento 2: retoma directo en openmvs.
+        assert len(calls) == 3, calls
+        assert all("--feature-type sift" in c for c in calls), calls
+        assert "--end-with opensfm" in calls[0]
+        assert "--rerun-from openmvs" in calls[1]
+        assert "--rerun-from openmvs" in calls[2]
+        assert "--end-with opensfm" not in calls[2]
+        assert (proj / "opensfm" / "canary.txt").is_file()
+        assert len(smi_count.read_text(encoding="utf-8").splitlines()) == 1
+
+    def test_build_3dmodel_y_use_3dmesh_preservan_artefactos_3d_en_cleanup_y_purga(self, tmp_path):
+        """Cuando skip_3dmodel == 0 (RAPTOR_BUILD_3DMODEL=1 o --use-3dmesh), ni
+        _odm_cleanup_intermediates ni _purgar_intermedios_odm deben borrar
+        odm_meshing/odm_mesh.ply ni odm_texturing/."""
+        stub = r"""
+_odm_invocar() {
+  local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
+  local p="processing/$name"
+  mkdir -p "$p/opensfm/features" "$p/opensfm/undistorted/images" \
+           "$p/odm_filterpoints" "$p/odm_meshing" "$p/odm_texturing" "$p/odm_texturing_25d" \
+           "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
+  echo '{}' > "$p/opensfm/reconstruction.json"
+  echo 'f' > "$p/opensfm/features/f.npz"
+  echo 'tracks_line_ok_12345' > "$p/opensfm/tracks.csv"
+  echo 'u' > "$p/opensfm/undistorted/images/DJI_0001.JPG"
+  echo 'pc' > "$p/odm_filterpoints/point_cloud.ply"
+  echo 'mesh3d_data' > "$p/odm_meshing/odm_mesh.ply"
+  echo 'mesh25d_data' > "$p/odm_meshing/odm_25dmesh.ply"
+  echo 'tex3d_obj' > "$p/odm_texturing/odm_textured_model_geo.obj"
+  echo 'tex3d_mtl' > "$p/odm_texturing/odm_textured_model.mtl"
+  echo 'tex25d_obj' > "$p/odm_texturing_25d/odm_textured_model_geo.obj"
+  echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
+  echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
+  echo 'dsm' > "$p/odm_dem/dsm.tif"
+  return 0
+}
+"""
+        # Caso 1: RAPTOR_BUILD_3DMODEL=1 con RAPTOR_OPTIMIZE_DISK=1
+        proj1 = _preparar_proyecto(tmp_path, name="b3d_odm", n_imgs=3)
+        r1 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb b3d_odm 8 4 --dsm\n_purgar_intermedios_odm processing/b3d_odm\n",
+            env_extra={"RAPTOR_BUILD_3DMODEL": "1", "RAPTOR_OPTIMIZE_DISK": "1"},
+        )
+        assert r1.returncode == 0, r1.stdout + r1.stderr
+        assert (proj1 / "odm_meshing" / "odm_mesh.ply").read_text(encoding="utf-8").strip() == "mesh3d_data"
+        assert (proj1 / "odm_texturing" / "odm_textured_model_geo.obj").is_file()
+        assert (proj1 / "odm_texturing" / "odm_textured_model.mtl").is_file()
+        assert not (proj1 / "odm_meshing" / "odm_25dmesh.ply").exists()
+        assert not (proj1 / "odm_texturing_25d").exists()
+        assert not (proj1 / "odm_filterpoints").exists()
+        assert not (proj1 / "opensfm" / "features").exists()
+
+        # Caso 2: --use-3dmesh (sin RAPTOR_BUILD_3DMODEL=1) con RAPTOR_OPTIMIZE_DISK=1
+        proj2 = _preparar_proyecto(tmp_path, name="u3d_odm", n_imgs=3)
+        r2 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb u3d_odm 8 4 --dsm --use-3dmesh\n_purgar_intermedios_odm processing/u3d_odm\n",
+            env_extra={"RAPTOR_BUILD_3DMODEL": "0", "RAPTOR_OPTIMIZE_DISK": "1"},
+        )
+        assert r2.returncode == 0, r2.stdout + r2.stderr
+        assert (proj2 / "odm_meshing" / "odm_mesh.ply").is_file()
+        assert (proj2 / "odm_texturing" / "odm_textured_model_geo.obj").is_file()
+        assert not (proj2 / "odm_meshing" / "odm_25dmesh.ply").exists()
+        assert not (proj2 / "odm_texturing_25d").exists()
+
+        # Caso 3: default (RAPTOR_BUILD_3DMODEL=0 sin --use-3dmesh) sigue purgando 3D
+        proj3 = _preparar_proyecto(tmp_path, name="no3d_odm", n_imgs=3)
+        r3 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb no3d_odm 8 4 --dsm\n_purgar_intermedios_odm processing/no3d_odm\n",
+            env_extra={"RAPTOR_BUILD_3DMODEL": "0", "RAPTOR_OPTIMIZE_DISK": "1"},
+        )
+        assert r3.returncode == 0, r3.stdout + r3.stderr
+        assert not (proj3 / "odm_meshing").exists()
+        assert not (proj3 / "odm_texturing").exists()
+
+    def test_firma_incluye_skip_3dmodel_efectivo_e_invalida_reuso_sin_force(self, tmp_path):
+        """Cambiar RAPTOR_BUILD_3DMODEL=0->1 o RAPTOR_SKIP_3DMODEL_LARGE_SCENE=1->0
+        debe cambiar _firma_proyecto_odm() e invalidar .raptor_sig/.raptor_odm_ok
+        SIN RAPTOR_FORCE_ODM=1, reconstruyendo en lugar de reusar."""
+        stub = r"""
+_odm_invocar() {
+  local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
+  local p="processing/$name"
+  echo "$name|$resume|$*" >> calls.log
+  mkdir -p "$p/opensfm/undistorted/images" "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
+  echo '{}' > "$p/opensfm/reconstruction.json"
+  echo 'tracks_line_ok_12345' > "$p/opensfm/tracks.csv"
+  echo 'u' > "$p/opensfm/undistorted/images/DJI_00001.JPG"
+  echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
+  echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
+  echo 'dsm' > "$p/odm_dem/dsm.tif"
+  return 0
+}
+"""
+        # 1) Escena normal: default (skip3d=1) -> RAPTOR_BUILD_3DMODEL=1 (skip3d=0) sin RAPTOR_FORCE_ODM
+        proj_norm = _preparar_proyecto(tmp_path, name="sig3d_norm", n_imgs=4)
+        r1 = _correr_bash(tmp_path, stub + "\nrun_odm rgb sig3d_norm 8 4 --dsm\n")
+        assert r1.returncode == 0, r1.stdout + r1.stderr
+        sig1 = (proj_norm / ".raptor_sig").read_text(encoding="utf-8").strip()
+
+        (tmp_path / "calls.log").unlink()
+        r2 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb sig3d_norm 8 4 --dsm\n",
+            env_extra={"RAPTOR_BUILD_3DMODEL": "1"},
+        )
+        assert r2.returncode == 0, r2.stdout + r2.stderr
+        assert not (tmp_path / "outputs" / "logs" / ".reusado_rgb").exists()
+        assert "reusando" not in r2.stdout
+        sig2 = (proj_norm / ".raptor_sig").read_text(encoding="utf-8").strip()
+        assert sig2 != sig1
+        calls2 = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls2) == 2
+        assert "--skip-3dmodel" not in calls2[1]
+        assert "--mesh-size 200000" in calls2[1]
+
+        # 2) Escena grande: RAPTOR_BUILD_3DMODEL=1 + default LARGE_SCENE=1 (skip3d=1) ->
+        #    RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0 (skip3d=0) SIN RAPTOR_FORCE_ODM
+        (tmp_path / "calls.log").unlink()
+        proj_big = _preparar_proyecto(tmp_path, name="sig3d_big", n_imgs=0)
+        _crear_fotos(proj_big, 15)
+        r3 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb sig3d_big 8 4 --dsm\n",
+            env_extra={"RAPTOR_LARGE_SCENE_PHOTOS": "10", "RAPTOR_BUILD_3DMODEL": "1"},
+        )
+        assert r3.returncode == 0, r3.stdout + r3.stderr
+        sig3 = (proj_big / ".raptor_sig").read_text(encoding="utf-8").strip()
+
+        (tmp_path / "calls.log").unlink()
+        r4 = _correr_bash(
+            tmp_path,
+            stub + "\nrun_odm rgb sig3d_big 8 4 --dsm\n",
+            env_extra={
+                "RAPTOR_LARGE_SCENE_PHOTOS": "10",
+                "RAPTOR_BUILD_3DMODEL": "1",
+                "RAPTOR_SKIP_3DMODEL_LARGE_SCENE": "0",
+            },
+        )
+        assert r4.returncode == 0, r4.stdout + r4.stderr
+        assert not (tmp_path / "outputs" / "logs" / ".reusado_rgb").exists()
+        assert "reusando" not in r4.stdout
+        sig4 = (proj_big / ".raptor_sig").read_text(encoding="utf-8").strip()
+        assert sig4 != sig3
+        calls4 = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+        assert len(calls4) == 4
+        assert all("--skip-3dmodel" not in c and "--mesh-size 200000" in c for c in calls4[1:])

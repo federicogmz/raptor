@@ -695,14 +695,18 @@ _odm_args thermal
         assert "--orthophoto-resolution 11.5" in args_user_res
         assert "--feature-quality ultra" in args_user_res
 
-        # 3. RAPTOR_THERMAL_NO_AUTOTUNE=1 desactiva overrides automáticos
+        # 3. RAPTOR_THERMAL_NO_AUTOTUNE=1 desactiva overrides automáticos del JSON
+        #    (conservando el piso base LWIR de B1 para presets no-tácticos: sift, ultra, 18000, 16)
         args_no_auto = _eval_args({"RAPTOR_THERMAL_NO_AUTOTUNE": "1"})
         assert "--feature-quality high" in args_no_auto
-        assert "--matcher-neighbors 8" in args_no_auto
+        assert "--feature-type sift" in args_no_auto
+        assert "--pc-quality ultra" in args_no_auto
+        assert "--min-num-features 18000" in args_no_auto
+        assert "--matcher-neighbors 16" in args_no_auto
         assert "--orthophoto-resolution 4" in args_no_auto
 
-        # 4. backend == dji_dirp NUNCA altera flags aunque el JSON trajera overrides,
-        #    salvo THERMAL_ORTHO_RES_CM explícito del usuario
+        # 4. backend == dji_dirp NUNCA adopta overrides del JSON (ej. matcher_neighbors 32,
+        #    feature_quality ultra, res 25.0), salvo THERMAL_ORTHO_RES_CM explícito del usuario
         meta_file.write_text(
             json.dumps(
                 {
@@ -718,12 +722,13 @@ _odm_args thermal
         )
         args_dji = _eval_args()
         assert "--feature-quality high" in args_dji
-        assert "--matcher-neighbors 8" in args_dji
+        assert "--matcher-neighbors 16" in args_dji
+        assert "--matcher-neighbors 32" not in args_dji
         assert "--orthophoto-resolution 4" in args_dji
 
         args_dji_res = _eval_args({"THERMAL_ORTHO_RES_CM": "9.2"})
         assert "--feature-quality high" in args_dji_res
-        assert "--matcher-neighbors 8" in args_dji_res
+        assert "--matcher-neighbors 16" in args_dji_res
         assert "--orthophoto-resolution 9.2" in args_dji_res
 
     def test_verificar_semilla_camara_soporta_brown_focal_x_y_perspective_focal(self, tmp_path: Path):

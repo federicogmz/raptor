@@ -669,3 +669,85 @@ esac
         assert "RAPTOR_TEXTURING_CONCURRENCY=1" in args_lines
         assert "RAPTOR_LARGE_SCENE_PHOTOS=900" in args_lines
         assert "RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0" in args_lines
+
+    def test_run_and_webapp_forward_b1_env_vars_and_optional_docker_limits(self, tmp_path: Path):
+        captured_run = tmp_path / "docker_run_b1.txt"
+        captured_web = tmp_path / "docker_web_b1.txt"
+        docker_script = f"""#!/usr/bin/env bash
+case "$1" in
+  info) exit 0 ;;
+  ps) exit 0 ;;
+  run)
+    shift
+    last=""
+    for a in "$@"; do last="$a"; done
+    if [[ "$last" == "run" ]]; then
+      printf '%s\\n' "$@" > "{captured_run}"
+    elif [[ "$last" == "webapp" ]]; then
+      printf '%s\\n' "$@" > "{captured_web}"
+    fi
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"""
+        _, raptor_copy, _, env = _setup_raptor_sandbox(tmp_path, docker_script)
+        input_dir = tmp_path / "photos"
+        runs_dir = tmp_path / "runs"
+        input_dir.mkdir()
+        b1_env = dict(
+            env,
+            RAPTOR_BUILD_3DMODEL="1",
+            RAPTOR_FEATURE_TYPE="sift",
+            RAPTOR_THERMAL_FEATURE_TYPE="dspsift",
+            RAPTOR_ODM_SPLIT="500",
+            RAPTOR_ODM_SPLIT_OVERLAP="150",
+            RAPTOR_ODM_SPLIT_ALLOW_GCP="1",
+            RAPTOR_MERGE_SKIP_BLENDING="1",
+            RAPTOR_DOCKER_CPUS="12",
+            RAPTOR_DOCKER_MEMORY="48g",
+        )
+
+        res_run = subprocess.run(
+            [str(raptor_copy), "run", "--input", str(input_dir), "--runs", str(runs_dir), "--no-gpu"],
+            env=b1_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_run.returncode == 0, res_run.stderr
+        run_lines = captured_run.read_text(encoding="utf-8").splitlines()
+
+        res_web = subprocess.run(
+            [str(raptor_copy), "webapp", "--runs", str(runs_dir), "--no-gpu", "--fg"],
+            env=b1_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_web.returncode == 0, res_web.stderr
+        web_lines = captured_web.read_text(encoding="utf-8").splitlines()
+
+        for lines in (run_lines, web_lines):
+            assert "--cpus" in lines and "12" in lines
+            assert "--memory" in lines and "48g" in lines
+            assert "RAPTOR_BUILD_3DMODEL=1" in lines
+            assert "RAPTOR_FEATURE_TYPE=sift" in lines
+            assert "RAPTOR_THERMAL_FEATURE_TYPE=dspsift" in lines
+            assert "RAPTOR_ODM_SPLIT=500" in lines
+            assert "RAPTOR_ODM_SPLIT_OVERLAP=150" in lines
+            assert "RAPTOR_ODM_SPLIT_ALLOW_GCP=1" in lines
+            assert "RAPTOR_MERGE_SKIP_BLENDING=1" in lines
+
+        # Sin límites definidos, no agrega --cpus ni --memory
+        res_plain = subprocess.run(
+            [str(raptor_copy), "run", "--input", str(input_dir), "--runs", str(runs_dir), "--no-gpu"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_plain.returncode == 0, res_plain.stderr
+        plain_lines = captured_run.read_text(encoding="utf-8").splitlines()
+        assert "--cpus" not in plain_lines
+        assert "--memory" not in plain_lines

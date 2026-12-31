@@ -69,7 +69,6 @@ from export_products import CATALOG as EXPORT_CATALOG  # noqa: E402 — misma fu
 from export_products import parse_vertical_datum  # noqa: E402
 from gcp_utils import (  # noqa: E402 — SSOT validación/resumen/guardas GCP
     MAX_GCP_BYTES,
-    VALID_VERTICAL_DATUMS,
     inspect_vertical_products,
     load_gcp_summary,
     normalize_on_insufficient,
