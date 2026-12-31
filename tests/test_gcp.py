@@ -86,6 +86,10 @@ def _cargar_funciones_odm() -> str:
         [
             _extraer_funcion(txt, "_firma_proyecto_odm"),
             _extraer_funcion(txt, "_verificar_semilla_camara"),
+            _extraer_funcion(txt, "_odm_stage_finished"),
+            _extraer_funcion(txt, "_odm_tex_dir_ok"),
+            _extraer_funcion(txt, "_odm_detect_resume_stage"),
+            _extraer_funcion(txt, "_odm_cleanup_intermediates"),
             _extraer_funcion(txt, "run_odm"),
             _extraer_funcion(txt, "_purgar_intermedios_odm"),
         ]
@@ -994,9 +998,11 @@ _odm_invocar() {
         assert "--end-with opensfm" in p1
         assert f"--gcp {proj}/gcp_list.txt" in p1 and "--force-gps" in p1
         assert "--skip-report" not in p1
+        assert "--optimize-disk-space" not in p1
         assert "--rerun-from openmvs" in p2
         assert f"--gcp {proj}/gcp_list.txt" in p2 and "--force-gps" in p2
         assert "--skip-report" in p2
+        assert "--optimize-disk-space" not in p2
 
         # B) --fast-orthophoto con GCP: 2 pasos (Paso 1 --end-with opensfm sin --skip-report;
         #    Paso 2 --rerun-from odm_georeferencing con --skip-report)
@@ -1015,6 +1021,7 @@ _odm_invocar() {
             and "--skip-report" in fcalls[1]
             and "--force-gps" in fcalls[1]
         )
+        assert all("--optimize-disk-space" not in c for c in fcalls)
 
         # C) Sin GCP: --fast-orthophoto queda en 1 sola llamada sin --gcp/--force-gps
         (tmp_path / "calls.log").unlink()
@@ -1026,6 +1033,7 @@ _odm_invocar() {
         ncalls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
         assert len(ncalls) == 1
         assert "--skip-report" in ncalls[0] and "--gcp" not in ncalls[0] and "--force-gps" not in ncalls[0]
+        assert "--optimize-disk-space" not in ncalls[0]
 
     def test_limpieza_stale_gcp_m7_y_m9_y_guarda_solo_en_run(self, tmp_path):
         # M7: el bloque de staging de entrypoint.sh borra gcp_list.txt y .raptor_gcp_meta.json si GCP_FILE=""

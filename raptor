@@ -334,31 +334,197 @@ Sale con código != 0 si el pipeline falla, para poder encadenarlo en CI.
 EOF
 }
 
+_RAPTOR_BUILD_TMP=""
+_RAPTOR_BUILD_CREATED=0
+_RAPTOR_BUILD_BACKUP=""
+_RAPTOR_BUILD_RESCUE_CID=""
+
+_cleanup_cmd_build() {
+  if [[ -n "${_RAPTOR_BUILD_RESCUE_CID:-}" ]]; then
+    docker rm -f "$_RAPTOR_BUILD_RESCUE_CID" >/dev/null 2>&1 || true
+    _RAPTOR_BUILD_RESCUE_CID=""
+  fi
+  if [[ -n "${_RAPTOR_BUILD_TMP:-}" ]]; then
+    rm -f "$_RAPTOR_BUILD_TMP" 2>/dev/null || true
+    _RAPTOR_BUILD_TMP=""
+  fi
+  if [[ -n "${_RAPTOR_BUILD_BACKUP:-}" ]]; then
+    if [[ -e "$_RAPTOR_BUILD_BACKUP" ]]; then
+      mv -f "$_RAPTOR_BUILD_BACKUP" "$AQUI/.zenith-bin" 2>/dev/null || true
+    fi
+    _RAPTOR_BUILD_BACKUP=""
+    _RAPTOR_BUILD_CREATED=0
+  elif [[ "${_RAPTOR_BUILD_CREATED:-0}" -eq 1 ]]; then
+    rm -f "$AQUI/.zenith-bin" 2>/dev/null || true
+    _RAPTOR_BUILD_CREATED=0
+  fi
+}
+
 cmd_build() {
+  local allow_no_zenith="${ALLOW_NO_ZENITH:-0}"
+  local skip_auto_zenith=0
+  local zenith_host=""
+  local zenith_ready=0
+
+  # 1. ZENITH_BIN explícito: exigir archivo regular, legible y no vacío (fail-closed)
+  if [[ -n "${ZENITH_BIN:-}" ]]; then
+    if [[ ! -f "$ZENITH_BIN" ]]; then
+      echo "❌ ZENITH_BIN no apunta a un archivo regular válido (no vacío): $ZENITH_BIN" >&2
+      return 1
+    fi
+    if [[ ! -r "$ZENITH_BIN" ]]; then
+      echo "❌ ZENITH_BIN no tiene permiso de lectura: $ZENITH_BIN" >&2
+      return 1
+    fi
+    if [[ ! -s "$ZENITH_BIN" ]]; then
+      echo "❌ ZENITH_BIN apunta a un archivo vacío (0 bytes): $ZENITH_BIN" >&2
+      return 1
+    fi
+    zenith_host="$ZENITH_BIN"
+  elif [[ "$allow_no_zenith" == "1" ]]; then
+    skip_auto_zenith=1
+  fi
+
   asegurar_docker
-  local zenith_musl="$(dirname "$AQUI")/zenith/target/x86_64-unknown-linux-musl/release/zenith"
-  local zenith_gnu="$(dirname "$AQUI")/zenith/target/release/zenith"
-  local zenith_host="${ZENITH_BIN:-}"
-  if [[ -z "$zenith_host" ]]; then
-    if [[ -f "$zenith_musl" ]]; then
-      zenith_host="$zenith_musl"
-      if [[ -f "$zenith_gnu" && "$zenith_gnu" -nt "$zenith_musl" ]]; then
-        echo "⚠  Aviso: $zenith_gnu es más reciente que el binario estático musl ($zenith_musl); recompilá con --target x86_64-unknown-linux-musl si cambiaste zenith." >&2
-      fi
+
+  _RAPTOR_BUILD_TMP=""
+  _RAPTOR_BUILD_CREATED=0
+  _RAPTOR_BUILD_BACKUP=""
+  _RAPTOR_BUILD_RESCUE_CID=""
+  trap '_cleanup_cmd_build' EXIT
+  trap '_cleanup_cmd_build; exit 130' INT
+  trap '_cleanup_cmd_build; exit 143' TERM
+
+  # Respetar un .zenith-bin preexistente si el usuario no pidió otro vía ZENITH_BIN
+  if [[ -z "$zenith_host" && -e "$AQUI/.zenith-bin" ]]; then
+    if [[ -f "$AQUI/.zenith-bin" && -s "$AQUI/.zenith-bin" ]]; then
+      echo "📦 Usando .zenith-bin preexistente: $AQUI/.zenith-bin"
+      zenith_ready=1
     else
-      zenith_host="$zenith_gnu"
+      echo "❌ $AQUI/.zenith-bin ya existe pero no es un archivo regular válido (no vacío)." >&2
+      _cleanup_cmd_build
+      trap - EXIT INT TERM
+      return 1
     fi
   fi
-  trap 'rm -f "$AQUI/.zenith-bin"' EXIT
-  if [[ -f "$zenith_host" ]]; then
-    echo "📦 Empaquetando zenith: $zenith_host"
-    cp -f "$zenith_host" "$AQUI/.zenith-bin"
+
+  # 2. Búsqueda en orden en el host si ZENITH_BIN no fue provisto
+  if [[ "$skip_auto_zenith" -eq 0 && "$zenith_ready" -eq 0 && -z "$zenith_host" ]]; then
+    local parent_dir
+    parent_dir="$(dirname "$AQUI")"
+    local musl_parent="${parent_dir}/zenith/target/x86_64-unknown-linux-musl/release/zenith"
+    local musl_local="${AQUI}/zenith/target/x86_64-unknown-linux-musl/release/zenith"
+    local gnu_parent="${parent_dir}/zenith/target/release/zenith"
+    local gnu_local="${AQUI}/zenith/target/release/zenith"
+    local -a candidates=(
+      "$musl_parent"
+      "$musl_local"
+      "$gnu_parent"
+      "$gnu_local"
+    )
+    [[ -n "${HOME:-}" ]] && candidates+=("${HOME}/.local/bin/zenith")
+    local cand
+    for cand in "${candidates[@]}"; do
+      if [[ -f "$cand" && -s "$cand" ]]; then
+        zenith_host="$cand"
+        break
+      fi
+    done
+    if [[ "$zenith_host" == "$musl_parent" && -f "$gnu_parent" && "$gnu_parent" -nt "$musl_parent" ]]; then
+      echo "⚠  Aviso: $gnu_parent es más reciente que el binario estático musl ($musl_parent); recompilá con --target x86_64-unknown-linux-musl si cambiaste zenith." >&2
+    elif [[ "$zenith_host" == "$musl_local" && -f "$gnu_local" && "$gnu_local" -nt "$musl_local" ]]; then
+      echo "⚠  Aviso: $gnu_local es más reciente que el binario estático musl ($musl_local); recompilá con --target x86_64-unknown-linux-musl si cambiaste zenith." >&2
+    fi
+    if [[ -z "$zenith_host" ]]; then
+      local cmd_zenith=""
+      cmd_zenith="$(command -v zenith 2>/dev/null || true)"
+      if [[ -n "$cmd_zenith" && -f "$cmd_zenith" && -s "$cmd_zenith" && -x "$cmd_zenith" ]]; then
+        zenith_host="$cmd_zenith"
+      fi
+    fi
   fi
+
+  # Copiar atómicamente el binario encontrado en el host a .zenith-bin
+  if [[ "$zenith_ready" -eq 0 && -n "$zenith_host" ]]; then
+    if [[ -e "$AQUI/.zenith-bin" && "$zenith_host" -ef "$AQUI/.zenith-bin" ]]; then
+      echo "📦 Usando .zenith-bin: $zenith_host"
+      zenith_ready=1
+    else
+      if [[ -e "$AQUI/.zenith-bin" ]]; then
+        _RAPTOR_BUILD_BACKUP="$(mktemp "$AQUI/.zenith-bin.bak.XXXXXX")"
+        mv -f "$AQUI/.zenith-bin" "$_RAPTOR_BUILD_BACKUP"
+      fi
+      echo "📦 Empaquetando zenith: $zenith_host"
+      local staged_tmp
+      staged_tmp="$(mktemp "$AQUI/.zenith-bin.tmp.XXXXXX")"
+      _RAPTOR_BUILD_TMP="$staged_tmp"
+      cp -f "$zenith_host" "$staged_tmp"
+      chmod +x "$staged_tmp"
+      mv -f "$staged_tmp" "$AQUI/.zenith-bin"
+      _RAPTOR_BUILD_TMP=""
+      _RAPTOR_BUILD_CREATED=1
+      zenith_ready=1
+    fi
+  fi
+
+  # 3. Rescate desde imagen local raptor:latest (o $IMAGE) si no está en el host
+  if [[ "$skip_auto_zenith" -eq 0 && "$zenith_ready" -eq 0 ]]; then
+    local -a rescue_imgs=("$IMAGE")
+    [[ "$IMAGE" == "raptor:latest" ]] || rescue_imgs+=("raptor:latest")
+    local rescue_img cid rescued_tmp
+    for rescue_img in "${rescue_imgs[@]}"; do
+      if docker image inspect "$rescue_img" >/dev/null 2>&1; then
+        cid="$(docker create "$rescue_img" 2>/dev/null || true)"
+        if [[ -n "$cid" ]]; then
+          _RAPTOR_BUILD_RESCUE_CID="$cid"
+          rescued_tmp="$(mktemp "$AQUI/.zenith-bin.tmp.XXXXXX")"
+          _RAPTOR_BUILD_TMP="$rescued_tmp"
+          if docker cp "${cid}:/usr/local/bin/zenith" "$rescued_tmp" >/dev/null 2>&1 \
+            && [[ -f "$rescued_tmp" && -s "$rescued_tmp" ]]; then
+            chmod +x "$rescued_tmp"
+            mv -f "$rescued_tmp" "$AQUI/.zenith-bin"
+            _RAPTOR_BUILD_TMP=""
+            _RAPTOR_BUILD_CREATED=1
+            zenith_ready=1
+            echo "📦 Rescatado zenith desde la imagen local ${rescue_img}"
+          else
+            rm -f "$rescued_tmp"
+            _RAPTOR_BUILD_TMP=""
+          fi
+          docker rm -f "$cid" >/dev/null 2>&1 || true
+          _RAPTOR_BUILD_RESCUE_CID=""
+          [[ "$zenith_ready" -eq 1 ]] && break
+        fi
+      fi
+    done
+  fi
+
+  # 4. Fail-closed si sigue faltando (salvo opt-out explícito ALLOW_NO_ZENITH=1)
+  if [[ "$zenith_ready" -eq 0 ]]; then
+    if [[ "$allow_no_zenith" == "1" ]]; then
+      echo "⚠  Aviso: construyendo sin zenith (ALLOW_NO_ZENITH=1); el modo 2.5D no funcionará." >&2
+    else
+      echo "❌ No se encontró el binario 'zenith' en el host ni en la imagen local 'raptor:latest'." >&2
+      echo "   Opciones:" >&2
+      echo "     1. Compilar ../zenith (cargo build --release --target x86_64-unknown-linux-musl)" >&2
+      echo "     2. Ejecutar ./install.sh para descargar zenith en ~/.local/bin/zenith" >&2
+      echo "     3. Pasar ZENITH_BIN=/ruta/a/zenith ./raptor build" >&2
+      echo "     4. Opt-out explícito (sin modo 2.5D): ALLOW_NO_ZENITH=1 ./raptor build" >&2
+      _cleanup_cmd_build
+      trap - EXIT INT TERM
+      return 1
+    fi
+  fi
+
   echo "🔨 Construyendo ${IMAGE}…"
   local rc=0
-  docker build -t "$IMAGE" "$AQUI" "$@" || rc=$?
-  rm -f "$AQUI/.zenith-bin"
-  trap - EXIT
+  if [[ "$allow_no_zenith" == "1" ]]; then
+    docker build --build-arg "ALLOW_NO_ZENITH=1" -t "$IMAGE" "$AQUI" "$@" || rc=$?
+  else
+    docker build -t "$IMAGE" "$AQUI" "$@" || rc=$?
+  fi
+  _cleanup_cmd_build
+  trap - EXIT INT TERM
   return $rc
 }
 
@@ -470,6 +636,9 @@ cmd_run() {
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
   [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
   [[ -n "${RAPTOR_THERMAL_NO_AUTOTUNE:-}" ]] && args+=(-e "RAPTOR_THERMAL_NO_AUTOTUNE=${RAPTOR_THERMAL_NO_AUTOTUNE}")
+  [[ -n "${RAPTOR_TEXTURING_CONCURRENCY:-}" ]] && args+=(-e "RAPTOR_TEXTURING_CONCURRENCY=${RAPTOR_TEXTURING_CONCURRENCY}")
+  [[ -n "${RAPTOR_LARGE_SCENE_PHOTOS:-}" ]] && args+=(-e "RAPTOR_LARGE_SCENE_PHOTOS=${RAPTOR_LARGE_SCENE_PHOTOS}")
+  [[ -n "${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}" ]] && args+=(-e "RAPTOR_SKIP_3DMODEL_LARGE_SCENE=${RAPTOR_SKIP_3DMODEL_LARGE_SCENE}")
   local _tvar _tval
   for _tvar in THERMAL_EMISSIVITY THERMAL_HUMIDITY THERMAL_DISTANCE THERMAL_REFLECTION; do
     _tval="${!_tvar:-}"
@@ -607,6 +776,9 @@ EOF
   [[ -n "${RAPTOR_CAMERA_SEED:-}" ]] && args+=(-e "RAPTOR_CAMERA_SEED=${RAPTOR_CAMERA_SEED}")
   [[ -n "${RAPTOR_THERMAL_NON_DIRP:-}" ]] && args+=(-e "RAPTOR_THERMAL_NON_DIRP=${RAPTOR_THERMAL_NON_DIRP}")
   [[ -n "${RAPTOR_THERMAL_NO_AUTOTUNE:-}" ]] && args+=(-e "RAPTOR_THERMAL_NO_AUTOTUNE=${RAPTOR_THERMAL_NO_AUTOTUNE}")
+  [[ -n "${RAPTOR_TEXTURING_CONCURRENCY:-}" ]] && args+=(-e "RAPTOR_TEXTURING_CONCURRENCY=${RAPTOR_TEXTURING_CONCURRENCY}")
+  [[ -n "${RAPTOR_LARGE_SCENE_PHOTOS:-}" ]] && args+=(-e "RAPTOR_LARGE_SCENE_PHOTOS=${RAPTOR_LARGE_SCENE_PHOTOS}")
+  [[ -n "${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-}" ]] && args+=(-e "RAPTOR_SKIP_3DMODEL_LARGE_SCENE=${RAPTOR_SKIP_3DMODEL_LARGE_SCENE}")
   local _tvar _tval
   for _tvar in THERMAL_EMISSIVITY THERMAL_HUMIDITY THERMAL_DISTANCE THERMAL_REFLECTION; do
     _tval="${!_tvar:-}"

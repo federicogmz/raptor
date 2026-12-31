@@ -422,7 +422,11 @@ sudo systemctl restart docker
 ### Step 1: Build the image
 
 ```bash
-docker build -t raptor .
+# Recommended: stages the zenith binary automatically (needed for 2.5D mode)
+./raptor build
+
+# Or directly with Docker (requires .zenith-bin in the build context, or opt out of 2.5D):
+docker build --build-arg ALLOW_NO_ZENITH=1 -t raptor .
 ```
 
 ### Step 2: Run it (all in one command!)
@@ -596,9 +600,12 @@ Useful environment variables (`-e VAR=value`):
 | `GCP_FILE` | - | Path inside container to `gcp_list.txt` for 3D ODM bundle adjustment (`--mode 3d` only; incompatible with `2.5d` and `SKIP_ODM=1`) |
 | `GCP_VERTICAL_DATUM` | `unspecified` | `unspecified` \| `orthometric` \| `ellipsoidal`. Declared vertical datum of GCP `Z` coordinates |
 | `GCP_ON_INSUFFICIENT` | `ask` | `ask` \| `skip` \| `include`. Policy when any sensor has `< 3` non-collinear GCPs or `< 2` photos/GCP |
-| `RAPTOR_OPTIMIZE_DISK` | `1` | `1` = pass `--optimize-disk-space` (Phase 2 / `--fast-orthophoto`) + purge intermediates after export (`prepare_dband_odm.py` stages MakerNote-stripped copies via `cp --reflink=auto`, zero-cost CoW on btrfs/XFS or full copy on ext4); `0` = keep all ODM intermediates (rebuilds cleanly if prior run was purged) |
+| `RAPTOR_OPTIMIZE_DISK` | `1` | `1` = purge heavy ODM intermediates when `run_odm` completes cleanly (plus `depthmaps/` after `odm_meshing` on large scenes) and after export instead of passing `--optimize-disk-space` during ODM execution, preserving native ODM resume sentinels (`prepare_dband_odm.py` stages MakerNote-stripped copies via `cp --reflink=auto`, zero-cost CoW on btrfs/XFS or full copy on ext4); `0` = keep all ODM intermediates (rebuilds cleanly if prior run was purged) |
 | `RAPTOR_FORCE_ODM` | `0` | `1` = ignore `.raptor_odm_ok` reuse signature and force ODM rebuild |
 | `RAPTOR_CAMERA_SEED` | `1` | `1` = seed OpenSfM Brown-Conrady intrinsics via `--cameras` from DJI M3T factory parameters (from Terra AT calibration across two M3T units) or XMP `DewarpData` (`DewarpFlag=0`), preventing nadir focal-depth drift under OpenSfM's default focal prior while keeping fine auto-calibration enabled (existing `.raptor_odm_ok` caches without `camseed` rebuild once when enabled); `0` = disable |
+| `RAPTOR_LARGE_SCENE_PHOTOS` | `1000` | Photo count threshold above which large-scene RAM guards engage during ODM `mvs_texturing` (forwarded automatically by `./raptor run` and `./raptor webapp`) |
+| `RAPTOR_TEXTURING_CONCURRENCY` | automatic | Manual thread limit for ODM `mvs_texturing` (`texrecon`); by default capped on large scenes (`> RAPTOR_LARGE_SCENE_PHOTOS`) to avoid CPU/RAM OOM (forwarded automatically by `./raptor run` and `./raptor webapp`) |
+| `RAPTOR_SKIP_3DMODEL_LARGE_SCENE` | `1` | `1` = pass `--skip-3dmodel` on large scenes (`> RAPTOR_LARGE_SCENE_PHOTOS`), skipping unused 3D mesh texturing without affecting 2.5D orthomosaics; `0` = keep full 3D texturing (forwarded automatically by `./raptor run` and `./raptor webapp`) |
 | `RAPTOR_TRIM_THERMAL_HULL` | `auto` | `auto` \| `on` \| `off`. Controls convex-hull edge trim on `thermal_orthomosaic.tif` (`auto` skips single-plane hull trim under strong relief `p95-p5 > max(80m, 0.75*AGL)` or excessive trim `> RAPTOR_THNAT_MAX_TRIM_FRAC` and rescues hull-crossing hotspots; `on` forces pure hull trim without border rescue; `off` disables spatial hull trim) |
 | `RAPTOR_THNAT_MAX_TRIM_FRAC` | `0.35` | Maximum fraction (`0.0–1.0`) of valid thermal pixels that `RAPTOR_TRIM_THERMAL_HULL=auto` allows the footprint hull to remove before aborting the hull trim |
 | `RAPTOR_THNAT_HOTSPOT_PROTECT_C` | `40.0` | Temperature threshold (`[20.0, 150.0]` °C) above which relative thermal hotspot clusters (`T - med_9x9 > 10 °C`, `>= 3 px`) crossing the hull boundary are rescued (`2 px` dilation within `12 px` of the hull) in `RAPTOR_TRIM_THERMAL_HULL=auto` |

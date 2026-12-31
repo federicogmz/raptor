@@ -46,6 +46,10 @@ def _cargar_funciones_disk() -> str:
     partes = [
         _extraer_funcion(txt, "_firma_proyecto_odm"),
         _extraer_funcion(txt, "_verificar_semilla_camara"),
+        _extraer_funcion(txt, "_odm_stage_finished"),
+        _extraer_funcion(txt, "_odm_tex_dir_ok"),
+        _extraer_funcion(txt, "_odm_detect_resume_stage"),
+        _extraer_funcion(txt, "_odm_cleanup_intermediates"),
         _extraer_funcion(txt, "run_odm"),
         _extraer_funcion(txt, "_purgar_intermedios_odm"),
     ]
@@ -134,7 +138,8 @@ _odm_invocar() {
   local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
   echo "$name|$conc|$label|$resume|$*" >> calls.log
   local p="processing/$name"
-  mkdir -p "$p/opensfm/undistorted/images" "$p/opensfm/features" "$p/opensfm/matches" "$p/opensfm/reports"
+  mkdir -p "$p/opensfm/undistorted/images" "$p/opensfm/undistorted/openmvs/depthmaps"
+  mkdir -p "$p/opensfm/features" "$p/opensfm/matches" "$p/opensfm/reports"
   mkdir -p "$p/odm_filterpoints" "$p/odm_meshing" "$p/odm_texturing" "$p/odm_texturing_25d"
   mkdir -p "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
   echo "run:${label}:${resume}:$$" > "$p/opensfm/reconstruction.json"
@@ -146,24 +151,30 @@ _odm_invocar() {
       echo '{}' > "$p/images.json"
     fi
   fi
+  echo "feat" > "$p/opensfm/features/DJI_0001.JPG.features.npz"
+  echo "match" > "$p/opensfm/matches/DJI_0001.JPG_matches.pkl.gz"
   echo "header_tracks_line_ok" > "$p/opensfm/tracks.csv"
   echo "undist_tracks_ok" > "$p/opensfm/undistorted/tracks.csv"
   echo "done" > "$p/opensfm/undistorted/nominal_done.txt"
   echo "u" > "$p/opensfm/undistorted/images/DJI_0001.JPG"
+  echo "dmap" > "$p/opensfm/undistorted/openmvs/depthmaps/depth0.dmap"
+  echo "mvs" > "$p/opensfm/undistorted/openmvs/scene_dense.mvs"
+  echo "ply" > "$p/opensfm/undistorted/openmvs/scene_dense_dense_filtered.ply"
+  echo "pc" > "$p/odm_filterpoints/point_cloud.ply"
+  echo "m3d" > "$p/odm_meshing/odm_mesh.ply"
+  echo "m25" > "$p/odm_meshing/odm_25dmesh.ply"
+  echo "obj" > "$p/odm_texturing_25d/odm_textured_model_geo.obj"
+  echo "mtl" > "$p/odm_texturing_25d/odm_textured_model.mtl"
   echo "tif" > "$p/odm_orthophoto/odm_orthophoto.tif"
   echo "laz" > "$p/odm_georeferencing/odm_georeferenced_model.laz"
   echo "dsm" > "$p/odm_dem/dsm.tif"
-  if [[ " $* " == *" --optimize-disk-space "* ]]; then
-    # Simula run_opensfm.py (--fast-orthophoto o rerun) / mvstex eliminando tracks/undistorted
-    rm -f "$p/opensfm/tracks.csv"
-  fi
   return 0
 }
 """
 
 
 class TestRunOdmOptimizeDisk:
-    def test_dense_2pass_crea_backup_y_solo_pasa_optimize_en_fase2(self, tmp_path):
+    def test_dense_2pass_sin_optimize_durante_ejecucion_y_purga_al_cierre(self, tmp_path):
         proj = _preparar_proyecto(tmp_path)
         r = _correr_bash(
             tmp_path,
@@ -175,11 +186,34 @@ class TestRunOdmOptimizeDisk:
         assert "--end-with opensfm" in calls[0]
         assert "--optimize-disk-space" not in calls[0], "Fase 1 NO debe llevar --optimize-disk-space"
         assert "--rerun-from openmvs" in calls[1]
-        assert "--optimize-disk-space" in calls[1], "Fase 2 sí debe llevar --optimize-disk-space"
-        assert (proj / "opensfm" / ".tracks.csv.bak").is_file()
+        assert "--optimize-disk-space" not in calls[1], "Fase 2 NO debe llevar --optimize-disk-space (Opción 1)"
         assert (proj / ".raptor_odm_ok").is_file()
+        assert (proj / ".raptor_sig").is_file()
+        # _odm_cleanup_intermediates eliminó intermedios al cerrar con status == 0
+        for purged in (
+            proj / "opensfm" / "features",
+            proj / "opensfm" / "matches",
+            proj / "opensfm" / "tracks.csv",
+            proj / "opensfm" / "undistorted" / "tracks.csv",
+            proj / "opensfm" / "undistorted" / "images",
+            proj / "opensfm" / "undistorted" / "openmvs" / "depthmaps",
+            proj / "opensfm" / "undistorted" / "openmvs" / "scene_dense.mvs",
+            proj / "opensfm" / "undistorted" / "openmvs" / "scene_dense_dense_filtered.ply",
+            proj / "odm_filterpoints" / "point_cloud.ply",
+            proj / "odm_meshing" / "odm_mesh.ply",
+            proj / "odm_meshing" / "odm_25dmesh.ply",
+        ):
+            assert not purged.exists(), f"{purged} debió limpiarse en _odm_cleanup_intermediates"
+        # Productos finales intactos
+        for kept in (
+            proj / "opensfm" / "reconstruction.json",
+            proj / "odm_orthophoto" / "odm_orthophoto.tif",
+            proj / "odm_georeferencing" / "odm_georeferenced_model.laz",
+            proj / "odm_dem" / "dsm.tif",
+        ):
+            assert kept.is_file(), f"{kept} debe conservarse intacto"
 
-    def test_fast_ortho_limpia_opensfm_si_tracks_falta_y_pasa_optimize(self, tmp_path):
+    def test_fast_ortho_limpia_opensfm_si_tracks_falta_y_no_pasa_optimize(self, tmp_path):
         proj = _preparar_proyecto(tmp_path, name="dband_odm")
         # Simula estado roto previo: reconstruction.json presente pero sin tracks.csv
         (proj / "opensfm" / "features").mkdir(parents=True)
@@ -191,8 +225,9 @@ _odm_invocar() {
   local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
   echo "$name|$conc|$label|$resume|$*" >> calls.log
   [[ ! -e "processing/$name/opensfm/stale_marker.txt" ]] || { echo "STALE_NOT_CLEANED"; return 9; }
-  mkdir -p "processing/$name/opensfm" "processing/$name/odm_orthophoto" "processing/$name/odm_georeferencing"
+  mkdir -p "processing/$name/opensfm/features" "processing/$name/odm_orthophoto" "processing/$name/odm_georeferencing"
   echo '{}' > "processing/$name/opensfm/reconstruction.json"
+  echo 'f' > "processing/$name/opensfm/features/f.npz"
   echo 'tif' > "processing/$name/odm_orthophoto/odm_orthophoto.tif"
   echo 'laz' > "processing/$name/odm_georeferencing/odm_georeferenced_model.laz"
   return 0
@@ -206,8 +241,10 @@ _odm_invocar() {
         calls = (tmp_path / "calls.log").read_text(encoding="utf-8").strip().splitlines()
         assert len(calls) == 1
         assert "--fast-orthophoto" in calls[0]
-        assert "--optimize-disk-space" in calls[0]
+        assert "--optimize-disk-space" not in calls[0]
+        assert not (proj / "opensfm" / "features").exists()
         assert (proj / ".raptor_odm_ok").is_file()
+        assert (proj / ".raptor_sig").is_file()
 
     def test_raptor_optimize_disk_0_preserva_comportamiento_legacy_y_no_purga(self, tmp_path):
         proj = _preparar_proyecto(tmp_path)
@@ -222,15 +259,17 @@ _odm_invocar() {
         calls = (tmp_path / "calls.log").read_text(encoding="utf-8").strip().splitlines()
         assert len(calls) == 2
         assert all("--optimize-disk-space" not in c for c in calls)
-        assert not (proj / "opensfm" / ".tracks.csv.bak").exists()
         assert not (proj / ".raptor_odm_ok").exists()
+        assert (proj / ".raptor_sig").is_file()
         assert not (proj / ".raptor_purgado").exists()
         assert (proj / "opensfm" / "undistorted" / "images" / "DJI_0001.JPG").is_file()
-        assert (proj / "odm_filterpoints").is_dir()
+        assert (proj / "opensfm" / "tracks.csv").is_file()
+        assert (proj / "odm_filterpoints" / "point_cloud.ply").is_file()
 
-    def test_reintento_tras_fallo_fase2_restaura_tracks_bak_y_quita_nominal_done(self, tmp_path):
+    def test_reintento_tras_fallo_fase2_conserva_centinelas_nativos_y_reanuda_openmvs(self, tmp_path):
         proj = _preparar_proyecto(tmp_path)
-        # Intento 1: Fase 1 ok, Fase 2 falla tras borrar tracks.csv y undistorted/images
+        # Intento 1: Fase 1 ok, Fase 2 falla (sin haber borrado tracks.csv ni undistorted/images);
+        # Intento 2: salta Fase 1 nativamente gracias a .raptor_phase1_ok + .raptor_sig y retoma en openmvs.
         stub_intentos = r"""
 _odm_invocar() {
   local name="$1" conc="$2" logfile="$3" label="$4" resume="$5"; shift 5
@@ -239,11 +278,6 @@ _odm_invocar() {
   [[ -f phase2_started.flag ]] && attempt_num=2
   echo "attempt=${attempt_num}|resume=${resume}|$*" >> calls.log
   if [[ "$resume" == "" ]]; then
-    if [[ "$attempt_num" -eq 2 ]]; then
-      [[ -s "$p/opensfm/tracks.csv" ]] || { echo "NO_TRACKS_RESTORED"; return 12; }
-      [[ ! -e "$p/opensfm/undistorted/nominal_done.txt" ]] || { echo "NOMINAL_DONE_STILL_THERE"; return 13; }
-      [[ -d "$p/opensfm/features" ]] || { echo "FEATURES_WIPED_UNEXPECTEDLY"; return 14; }
-    fi
     mkdir -p "$p/opensfm/undistorted/images" "$p/opensfm/features" "$p/opensfm/matches"
     echo '{}' > "$p/opensfm/reconstruction.json"
     echo "real_tracks_12345" > "$p/opensfm/tracks.csv"
@@ -254,10 +288,11 @@ _odm_invocar() {
   else
     if [[ ! -f phase2_started.flag ]]; then
       : > phase2_started.flag
-      rm -f "$p/opensfm/tracks.csv"
-      rm -rf "$p/opensfm/undistorted/images"
       return 1
     fi
+    [[ -s "$p/opensfm/tracks.csv" ]] || { echo "TRACKS_MISSING"; return 12; }
+    [[ -d "$p/opensfm/features" ]] || { echo "FEATURES_MISSING"; return 14; }
+    [[ -f "$p/opensfm/undistorted/images/DJI_0001.JPG" ]] || { echo "UNDIST_MISSING"; return 15; }
     mkdir -p "$p/odm_orthophoto" "$p/odm_georeferencing" "$p/odm_dem"
     echo 'tif' > "$p/odm_orthophoto/odm_orthophoto.tif"
     echo 'laz' > "$p/odm_georeferencing/odm_georeferenced_model.laz"
@@ -270,21 +305,27 @@ _odm_invocar() {
             tmp_path,
             stub_intentos + "\nset +e\nrun_odm rgb rgb_odm 8 4 --dsm\n",
         )
-        # run_odm hace exit $status si falla; verificamos en dos invocaciones como hace el bucle de retry
         assert r1.returncode == 1
         assert not (proj / ".raptor_odm_ok").exists()
-        assert (proj / "opensfm" / ".tracks.csv.bak").is_file()
+        assert (proj / ".raptor_phase1_ok").is_file()
+        assert (proj / ".raptor_sig").is_file()
+        assert (proj / "opensfm" / "tracks.csv").is_file()
+        assert (proj / "opensfm" / "undistorted" / "images" / "DJI_0001.JPG").is_file()
 
         r2 = _correr_bash(
             tmp_path,
-            stub_intentos + "\nrun_odm rgb rgb_odm 8 4 --dsm\n",
+            stub_intentos + "\nRAPTOR_ODM_ATTEMPT=2 run_odm rgb rgb_odm 8 4 --dsm\n",
         )
         assert r2.returncode == 0, r2.stdout + r2.stderr
         assert (proj / ".raptor_odm_ok").is_file()
-        assert "attempt=2|resume=openmvs" in (tmp_path / "calls.log").read_text(encoding="utf-8")
+        calls_txt = (tmp_path / "calls.log").read_text(encoding="utf-8")
+        assert "attempt=2|resume=openmvs|" in calls_txt
+        assert "attempt=2|resume=|" not in calls_txt
 
-        # Si NO existe .tracks.csv.bak (o es <= 10 B), limpia opensfm/ en lugar de chocar
+        # Si tracks.csv quedó truncado (<= 10 B) bajo firma coincidente, limpia opensfm/ en lugar de chocar
         proj_bad = _preparar_proyecto(tmp_path, name="thermal_odm")
+        sig_bad = _correr_bash(tmp_path, "_firma_proyecto_odm processing/thermal_odm\n").stdout.strip()
+        (proj_bad / ".raptor_sig").write_text(sig_bad + "\n", encoding="utf-8")
         (proj_bad / "opensfm").mkdir(parents=True)
         (proj_bad / "opensfm" / "reconstruction.json").write_text("{}", encoding="utf-8")
         (proj_bad / "opensfm" / "tracks.csv").write_text("#\n", encoding="utf-8")
@@ -652,7 +693,9 @@ _odm_invocar() {
 
     def test_camseed_fast_orthophoto_usuario_cameras_y_preserva_parcial_sin_semilla(self, tmp_path):
         proj = _preparar_proyecto(tmp_path, name="thermal_native_odm")
-        # Proyecto parcial sin semilla ni ok_marker (p. ej. térmico) NO debe borrarse
+        # Proyecto parcial con firma coincidente y sin semilla ni ok_marker (p. ej. térmico interrumpido) NO debe borrarse
+        sig_th = _correr_bash(tmp_path, "_firma_proyecto_odm processing/thermal_native_odm\n").stdout.strip()
+        (proj / ".raptor_sig").write_text(sig_th + "\n", encoding="utf-8")
         (proj / "opensfm").mkdir(parents=True)
         (proj / "opensfm" / "reconstruction.json").write_text('[{"shots": {}}]', encoding="utf-8")
         (proj / "opensfm" / "tracks.csv").write_text("0\t1\t2\t3\n" * 5, encoding="utf-8")
@@ -924,12 +967,9 @@ _odm_invocar() {
       : > attempt1_fase1_done
       return 0
     fi
-    # Intento 2: Fase 1 NO debió ser purgada por RAPTOR_FORCE_ODM=1
-    [[ -f "$p/opensfm/fase1_sentinel.txt" ]] || { echo "FASE1_WAS_REPURGED_ON_RETRY" >&2; return 92; }
-    [[ -f "$p/opensfm/reconstruction.json" ]] || { echo "RECON_WAS_REPURGED_ON_RETRY" >&2; return 93; }
-    echo "PRESERVED_IN_RETRY" > retry_check.txt
-    _odm_base "$@"
-    return 0
+    # Intento 2: Fase 1 NO debe re-ejecutarse ni purgarse si ya está íntegra
+    echo "PHASE1_RERAN_UNEXPECTEDLY" >&2
+    return 92
   fi
   if [[ ! -f "fase2_failed_once" ]]; then
     : > fase2_failed_once
@@ -939,6 +979,8 @@ _odm_invocar() {
     return 1
   fi
   [[ -f "$p/opensfm/fase1_sentinel.txt" ]] || { echo "FASE1_LOST_BEFORE_FASE2_RETRY" >&2; return 94; }
+  [[ -f "$p/opensfm/reconstruction.json" ]] || { echo "RECON_WAS_REPURGED_ON_RETRY" >&2; return 93; }
+  echo "PRESERVED_IN_RETRY" > retry_check.txt
   _odm_base "$@"
 }
 """

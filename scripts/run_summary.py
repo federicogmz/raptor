@@ -94,6 +94,41 @@ def _info_vector(path):
         ds = None
 
 
+def _load_odm_failures(outputs_dir=OUTPUTS):
+    """Lee outputs/logs/odm_*_failure.json escritos por run_odm() al fallar."""
+    logs_dir = os.path.join(outputs_dir, "logs")
+    if not os.path.isdir(logs_dir):
+        return {}
+    failures = {}
+    for fname in sorted(os.listdir(logs_dir)):
+        if not (fname.startswith("odm_") and fname.endswith("_failure.json")):
+            continue
+        fpath = os.path.join(logs_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        sensor = str(data.get("sensor") or fname[len("odm_") : -len("_failure.json")])
+        entry = {
+            "exit_code": data.get("exit_code"),
+            "signal": data.get("signal"),
+            "likely_oom": bool(data.get("likely_oom", False)),
+            "stage": data.get("stage"),
+            "mem_available_gb": data.get("mem_available_gb"),
+            "loadavg": data.get("loadavg"),
+        }
+        for extra_key in ("attempt", "mem_snapshot", "mem_total_gb", "swap_total_gb", "swap_free_gb", "timestamp"):
+            if extra_key in data:
+                entry[extra_key] = data[extra_key]
+        failures[sensor] = entry
+    return failures
+
+
 def main():
     codigo = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     resumen = {
@@ -148,6 +183,10 @@ def main():
     vprov = load_all_vertical_provenance(OUTPUTS)
     if vprov:
         resumen["vertical_provenance"] = vprov
+
+    odm_failures = _load_odm_failures(OUTPUTS)
+    if odm_failures:
+        resumen["odm_failures"] = odm_failures
 
     export_dir = os.environ.get("EXPORT_DIR", "").strip()
     if export_dir:

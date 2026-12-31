@@ -36,14 +36,34 @@ RUN python3 scripts/check_deps.py
 RUN python3 docker/patch_odm_multispectral.py
 RUN chmod +x dji_thermal_sdk/utility/bin/linux/release_x64/* \
     && chmod +x docker/entrypoint.sh docker/setup-data.sh docker/setup-data-multispectral.sh \
-    && ( if [ -f /app/.zenith-bin ]; then mv /app/.zenith-bin /usr/local/bin/zenith && chmod +x /usr/local/bin/zenith; elif [ -f /app/zenith/target/x86_64-unknown-linux-musl/release/zenith ]; then cp /app/zenith/target/x86_64-unknown-linux-musl/release/zenith /usr/local/bin/zenith && chmod +x /usr/local/bin/zenith; elif [ -f /app/zenith/target/release/zenith ]; then cp /app/zenith/target/release/zenith /usr/local/bin/zenith && chmod +x /usr/local/bin/zenith; fi || true ) \
     && ln -s ../outputs geovisor/outputs
-RUN if [ -x /usr/local/bin/zenith ]; then /usr/local/bin/zenith --help >/dev/null; fi
 # El geovisor se sirve bajo /geovisor/ y pide sus datos con rutas relativas
 # (outputs/area_afectada.geojson, tiles/bounds.json), pero outputs/ es un
 # volumen hermano montado en /app/outputs, no adentro de geovisor/ — el
 # symlink lo resuelve sin duplicar el volumen ni
 # tocar las rutas relativas que ya usa el Makefile (todas relativas a /app).
+
+ARG ALLOW_NO_ZENITH=0
+RUN set -e; \
+    if [ -f /app/.zenith-bin ] && [ -s /app/.zenith-bin ]; then \
+        mv /app/.zenith-bin /usr/local/bin/zenith && chmod +x /usr/local/bin/zenith; \
+    elif [ -f /app/zenith/target/x86_64-unknown-linux-musl/release/zenith ] && [ -s /app/zenith/target/x86_64-unknown-linux-musl/release/zenith ]; then \
+        cp /app/zenith/target/x86_64-unknown-linux-musl/release/zenith /usr/local/bin/zenith && chmod +x /usr/local/bin/zenith; \
+    elif [ -f /app/zenith/target/release/zenith ] && [ -s /app/zenith/target/release/zenith ]; then \
+        cp /app/zenith/target/release/zenith /usr/local/bin/zenith && chmod +x /usr/local/bin/zenith; \
+    elif [ "${ALLOW_NO_ZENITH}" = "1" ]; then \
+        echo "WARNING: building without zenith (ALLOW_NO_ZENITH=1); 2.5D mode will be unavailable." >&2; \
+    else \
+        echo "ERROR: zenith binary missing from build context (/app/.zenith-bin or /app/zenith/target/...)." >&2; \
+        echo "Provide zenith via './raptor build', 'ZENITH_BIN=/ruta/a/zenith ./raptor build', or copy it to '.zenith-bin' (opt-out: --build-arg ALLOW_NO_ZENITH=1)." >&2; \
+        exit 1; \
+    fi
+RUN set -e; \
+    if [ "${ALLOW_NO_ZENITH}" = "1" ] && [ ! -e /usr/local/bin/zenith ]; then \
+        echo "WARNING: skipping zenith verification (ALLOW_NO_ZENITH=1)." >&2; \
+    else \
+        [ -s /usr/local/bin/zenith ] && [ -x /usr/local/bin/zenith ] && /usr/local/bin/zenith --help >/dev/null; \
+    fi
 
 # nvidia-container-cli exige cuda>=12.9; con drivers algo más viejos (p.ej.
 # CUDA 12.8) el contenedor con --gpus all ni arranca. CUDA 12.x es

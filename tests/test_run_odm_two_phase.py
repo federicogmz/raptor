@@ -90,10 +90,12 @@ class TestDosFasesDeODM:
         assert "--max-concurrency 3" in fase1
         assert "--end-with opensfm" in fase1
         assert "--rerun-from" not in fase1
+        assert "--optimize-disk-space" not in fase1
 
         assert "--max-concurrency 7" in fase2
         assert "--rerun-from openmvs" in fase2
         assert "--end-with" not in fase2
+        assert "--optimize-disk-space" not in fase2
 
     def test_la_fase_que_escribe_config_yaml_lleva_la_concurrencia_liviana(self, tmp_path):
         """La regresión que este archivo existe para atajar.
@@ -137,6 +139,7 @@ class TestDosFasesDeODM:
         assert "--max-concurrency 3" in llamadas[0], llamadas[0]
         assert "--end-with" not in llamadas[0]
         assert "--rerun-from" not in llamadas[0]
+        assert "--optimize-disk-space" not in llamadas[0]
 
     def test_pasa_los_argumentos_propios_de_odm_a_ambas_fases(self, tmp_path):
         registro = tmp_path / "llamadas.txt"

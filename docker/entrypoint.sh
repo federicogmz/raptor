@@ -30,7 +30,7 @@
 #   TERRENO         plano | escarpado — escarpado fuerza SfM incremental
 #   MAX_CONCURRENCY fuerza los hilos de ODM (default: según RAM disponible)
 #   RAPTOR_ODM_PARALELO  cuántas reconstrucciones a la vez (default: auto)
-#   RAPTOR_OPTIMIZE_DISK 1 (default) = --optimize-disk-space + purga tras exportar; 0 = conservar todo
+#   RAPTOR_OPTIMIZE_DISK 1 (default) = purga de intermedios al cerrar run_odm y tras exportar; 0 = conservar todo
 #   RAPTOR_FORCE_ODM     1 = purgar artefactos previos y reconstruir desde cero (ignora .raptor_odm_ok)
 #   PORT / SERVE / VERBOSE
 #
@@ -681,6 +681,7 @@ safe_concurrency() {
 echo "--- [1/5] Preparación + reconstrucción, por sensor ---"
 pipeline_header
 mkdir -p outputs/logs
+[[ "${SKIP_ODM:-0}" -eq 0 ]] && rm -f outputs/logs/odm_*_failure.json
 
 # Presupuesto de concurrencia COMPARTIDO para la PREPARACIÓN: multiespectral,
 # térmico y banda D paralelizan CADA UNO puertas adentro (copia+exiftool /
@@ -836,50 +837,227 @@ for k, cfg in seed.items():
 PY
 }
 
+_odm_stage_finished() {
+  local stage="$1" logfile="${2:-}" proj_dir="${3:-}"
+  if [[ -n "$proj_dir" && -f "${proj_dir}/.raptor_stage_done_${stage}" ]]; then
+    return 0
+  fi
+  if [[ -n "$logfile" ]]; then
+    if [[ -s "$logfile" ]] && grep -Fq "Finished ${stage} stage" "$logfile" 2>/dev/null; then
+      return 0
+    fi
+    local _att_prefix="${logfile%.log}.attempt" _att
+    for _att in "${_att_prefix}"*.log; do
+      [[ -s "$_att" ]] || continue
+      if grep -Fq "Finished ${stage} stage" "$_att" 2>/dev/null; then
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+_odm_tex_dir_ok() {
+  local tex_dir="$1" proj_dir="$2" check_bands="${3:-0}"
+  [[ -s "${tex_dir}/odm_textured_model_geo.obj" && -s "${tex_dir}/odm_textured_model.mtl" ]] || return 1
+  if [[ "$check_bands" -eq 1 ]]; then
+    local n_nvm=0 f
+    for f in "${proj_dir}/opensfm/undistorted/"reconstruction_*.nvm; do
+      [[ -s "$f" ]] && n_nvm=$((n_nvm + 1))
+    done
+    if [[ "$n_nvm" -gt 1 ]]; then
+      local n_obj=0 n_mtl=0
+      n_obj="$(find "$tex_dir" -maxdepth 2 -type f -name 'odm_textured_model_geo.obj' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')"
+      n_mtl="$(find "$tex_dir" -maxdepth 2 -type f -name 'odm_textured_model.mtl' -size +0c 2>/dev/null | wc -l | tr -d '[:space:]')"
+      [[ "${n_obj:-0}" -ge "$n_nvm" && "${n_mtl:-0}" -ge "$n_nvm" ]] || return 1
+    fi
+    local sub base
+    for sub in "${tex_dir}"/*/; do
+      [[ -d "$sub" ]] || continue
+      base="$(basename "$sub")"
+      [[ "$base" == "tmp" || "$base" == "packed" ]] && continue
+      [[ -s "${sub}odm_textured_model_geo.obj" && -s "${sub}odm_textured_model.mtl" ]] || return 1
+    done
+  fi
+  return 0
+}
+
+# Detecta la etapa exacta de ODM desde donde reanudar cuando Fase 1
+# (opensfm/reconstruction.json) ya está íntegra. Exige para CADA etapa tanto
+# artefacto no vacío (-s) como evidencia explícita de finalización
+# (_odm_stage_finished: "Finished <stage> stage" en log o .raptor_stage_done_*).
+_odm_detect_resume_stage() {
+  local proj_dir="$1" fast_ortho="$2" needs_dsm="$3" needs_dtm="$4" \
+        skip_3dmodel="$5" use_3dmesh="$6" has_gcp="$7" logfile="${8:-}"
+
+  if [[ -z "$logfile" ]]; then
+    local _pbase
+    _pbase="$(basename "$proj_dir")"
+    case "$_pbase" in
+      thermal_native_odm) logfile="outputs/logs/odm_thermal.log" ;;
+      *_odm)              logfile="outputs/logs/odm_${_pbase%_odm}.log" ;;
+      *)                  logfile="outputs/logs/odm_${_pbase}.log" ;;
+    esac
+  fi
+
+  [[ "$fast_ortho" -eq 1 && "$use_3dmesh" -eq 0 ]] && skip_3dmodel=1
+
+  local openmvs_ok=0
+  if [[ "$fast_ortho" -eq 1 ]]; then
+    openmvs_ok=1
+  elif [[ -s "${proj_dir}/opensfm/undistorted/openmvs/scene_dense_dense_filtered.ply" ]] \
+       && _odm_stage_finished "openmvs" "$logfile" "$proj_dir"; then
+    openmvs_ok=1
+  fi
+
+  local filter_ok=0
+  if [[ -s "${proj_dir}/odm_filterpoints/point_cloud.ply" ]] \
+     && _odm_stage_finished "odm_filterpoints" "$logfile" "$proj_dir"; then
+    filter_ok=1
+  fi
+
+  local mesh_ok=0
+  if _odm_stage_finished "odm_meshing" "$logfile" "$proj_dir"; then
+    if [[ "$use_3dmesh" -eq 1 ]]; then
+      [[ -s "${proj_dir}/odm_meshing/odm_mesh.ply" ]] && mesh_ok=1
+    else
+      [[ -s "${proj_dir}/odm_meshing/odm_25dmesh.ply" \
+         && ( "$skip_3dmodel" -eq 1 || -s "${proj_dir}/odm_meshing/odm_mesh.ply" ) ]] && mesh_ok=1
+    fi
+  fi
+
+  local tex_ok=0
+  if _odm_stage_finished "mvs_texturing" "$logfile" "$proj_dir"; then
+    if [[ "$use_3dmesh" -eq 1 ]]; then
+      _odm_tex_dir_ok "${proj_dir}/odm_texturing" "$proj_dir" 1 && tex_ok=1
+    else
+      if _odm_tex_dir_ok "${proj_dir}/odm_texturing_25d" "$proj_dir" 1 \
+         && ( [[ "$skip_3dmodel" -eq 1 ]] || _odm_tex_dir_ok "${proj_dir}/odm_texturing" "$proj_dir" 0 ); then
+        tex_ok=1
+      fi
+    fi
+  fi
+
+  if [[ "$openmvs_ok" -eq 1 && "$filter_ok" -eq 1 && "$mesh_ok" -eq 1 && "$tex_ok" -eq 1 ]]; then
+    local georef_ok=0
+    if [[ -s "${proj_dir}/odm_georeferencing/odm_georeferenced_model.laz" ]] \
+       && _odm_stage_finished "odm_georeferencing" "$logfile" "$proj_dir"; then
+      georef_ok=1
+    fi
+    if [[ "$georef_ok" -eq 1 ]]; then
+      local dem_ok=0
+      if [[ "$needs_dsm" -eq 0 && "$needs_dtm" -eq 0 ]]; then
+        dem_ok=1
+      elif _odm_stage_finished "odm_dem" "$logfile" "$proj_dir" \
+           && [[ ( "$needs_dsm" -eq 0 || -s "${proj_dir}/odm_dem/dsm.tif" ) \
+              && ( "$needs_dtm" -eq 0 || -s "${proj_dir}/odm_dem/dtm.tif" ) ]]; then
+        dem_ok=1
+      fi
+      if [[ "$dem_ok" -eq 0 ]]; then
+        echo "odm_dem"
+      elif [[ -s "${proj_dir}/odm_orthophoto/odm_orthophoto.tif" ]] \
+           && _odm_stage_finished "odm_orthophoto" "$logfile" "$proj_dir"; then
+        echo "odm_report"
+      else
+        echo "odm_orthophoto"
+      fi
+      return 0
+    fi
+    echo "odm_georeferencing"
+    return 0
+  fi
+
+  local has_undist=0
+  if [[ -d "${proj_dir}/opensfm/undistorted/images" \
+     && -n "$(ls -A "${proj_dir}/opensfm/undistorted/images" 2>/dev/null || true)" ]]; then
+    has_undist=1
+  fi
+  if [[ "$has_undist" -eq 0 ]]; then
+    echo "needs_undistort"
+    return 0
+  fi
+
+  if [[ "$openmvs_ok" -eq 0 ]]; then
+    echo "openmvs"
+    return 0
+  fi
+  if [[ "$filter_ok" -eq 0 ]]; then
+    echo "odm_filterpoints"
+    return 0
+  fi
+  if [[ "$mesh_ok" -eq 0 ]]; then
+    echo "odm_meshing"
+    return 0
+  fi
+  echo "mvs_texturing"
+}
+
+# Limpia al cierre exitoso de run_odm() los intermedios pesados que antes
+# borraba --optimize-disk-space durante la corrida, conservando intactos los
+# productos consumidos aguas abajo (reconstruction.json, stats, ortofoto, .laz, DSM).
+_odm_cleanup_intermediates() {
+  local p="${1:-}"
+  [[ -n "$p" && -d "$p" ]] || return 0
+  rm -rf \
+    "$p/opensfm/features" \
+    "$p/opensfm/matches" \
+    "$p/opensfm/reports" \
+    "$p/opensfm/tracks.csv" \
+    "$p/opensfm/.tracks.csv.bak" \
+    "$p/opensfm/reconstruction.backup.json" \
+    "$p/opensfm/undistorted/tracks.csv" \
+    "$p/opensfm/undistorted/images" \
+    "$p/opensfm/undistorted/depthmaps" \
+    "$p/opensfm/undistorted/openmvs/depthmaps" \
+    "$p/opensfm/undistorted/openmvs"/scene_dense* \
+    "$p/odm_filterpoints/point_cloud.ply" \
+    "$p/odm_meshing/odm_mesh.ply" \
+    "$p/odm_meshing/odm_25dmesh.ply"
+}
+
 run_odm() {
   # $3/$4: concurrencia liviana (SfM) / "segura" (MVS). ODM solo acepta UN
   # --max-concurrency por invocación, así que para darle a cada fase la suya
-  # hay que partir la corrida en dos.
-  #
-  # DÓNDE SE PARTE, Y POR QUÉ AHÍ (esto estuvo mal y costó horas por misión):
-  # el único lugar que escribe opensfm/config.yaml —con la concurrencia que
-  # de verdad usan detect_features/match/reconstruct/undistort— es
-  # OSFMContext.setup(), y lo llama la etapa **opensfm**, no la etapa dataset;
-  # y solo lo (re)escribe si image_list.txt todavía no existe. Con el corte
-  # anterior (`--end-with dataset`) la fase 1 nunca creaba image_list.txt, así
-  # que era la fase 2 —la PESADA— la que fijaba el config: el split hacía
-  # exactamente lo contrario de lo que buscaba. Cortando EN opensfm, la fase 2
-  # revisita la etapa sin rerun y con image_list.txt ya presente, así que no
-  # pisa el ajuste de la fase 1. OpenMVS lee args.max_concurrency directo.
+  # hay que partir la corrida en dos (y en escenas grandes > 1000 fotos,
+  # separar 2a openmvs..odm_meshing, 2b mvs_texturing y 2c odm_georeferencing+).
+  # NO se pasa --optimize-disk-space durante la ejecución para preservar todos
+  # los centinelas reales de ODM 3.6.2 y reanudar 100% nativo; los intermedios
+  # se purgan al cerrar run_odm() con status == 0 (y depthmaps/ tras 2a).
   local label="$1" name="$2" light_conc="$3" heavy_conc="$4"; shift 4
   local logfile="outputs/logs/odm_${label}.log"
+  local failure_json="outputs/logs/odm_${label}_failure.json"
   local proj_dir="processing/${name}"
   local opt_disk="${RAPTOR_OPTIMIZE_DISK:-1}"
   [[ "$opt_disk" == "1" ]] && opt_disk=1 || opt_disk=0
   local force_odm="${RAPTOR_FORCE_ODM:-0}"
   [[ "$force_odm" == "1" ]] && force_odm=1 || force_odm=0
   local ok_marker="${proj_dir}/.raptor_odm_ok"
+  local sig_marker="${proj_dir}/.raptor_sig"
+  local phase1_marker="${proj_dir}/.raptor_phase1_ok"
   local purgado_marker="${proj_dir}/.raptor_purgado"
   local reused_flag="outputs/logs/.reusado_${label}"
+  local attempt="${RAPTOR_ODM_ATTEMPT:-1}"
+  [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=1
   mkdir -p "$(dirname "$logfile")"
   rm -f "$reused_flag"
-  # Log FRESCO por corrida, truncado acá y no en el filtro: las dos fases
-  # escriben al mismo archivo en modo append, así que truncar del lado del
-  # filtro borraría la fase 1 al arrancar la fase 2. Sin esto los logs se
-  # acumulaban entre corridas — odm_thermal.log de barbosa-picodegallo
-  # terminó con DOS reconstrucciones completas superpuestas, lo que hace
-  # imposible leer de ahí cuánto tardó cada etapa.
+  # Preserva evidencia forense de intentos previos antes de truncar en retry;
+  # en intento 1 limpia logs de intentos viejos para no contaminar _odm_stage_finished.
+  if [[ "$attempt" -gt 1 && -s "$logfile" ]]; then
+    local prev_attempt=$((attempt - 1))
+    cp -f "$logfile" "outputs/logs/odm_${label}.attempt${prev_attempt}.log" 2>/dev/null || true
+  elif [[ "$attempt" -eq 1 ]]; then
+    rm -f "$failure_json" "outputs/logs/odm_${label}.attempt"*.log
+  fi
   : > "$logfile"
-  # Con --fast-orthophoto ODM ni siquiera conecta la etapa openmvs a la
-  # cadena (stages/odm_app.py: opensfm.connect(filterpoints) directo), así
-  # que no hay ninguna etapa pesada que proteger con una concurrencia más
-  # baja — partir la corrida ahí sería puro costo de arranque. Una sola
-  # invocación, toda con la concurrencia liviana.
-  local fast_ortho=0 needs_dsm=0 has_user_cameras=0 a
+
+  local fast_ortho=0 needs_dsm=0 needs_dtm=0 has_user_cameras=0 skip_3dmodel=0 use_3dmesh=0 a
   for a in "$@"; do
     [[ "$a" == "--fast-orthophoto" ]] && fast_ortho=1
     [[ "$a" == "--dsm" ]] && needs_dsm=1
+    [[ "$a" == "--dtm" ]] && needs_dtm=1
     [[ "$a" == "--cameras" || "$a" == --cameras=* ]] && has_user_cameras=1
+    [[ "$a" == "--skip-3dmodel" ]] && skip_3dmodel=1
+    [[ "$a" == "--use-3dmesh" ]] && use_3dmesh=1
   done
 
   local seed_file="${proj_dir}/.raptor_camera_seed.json"
@@ -904,15 +1082,19 @@ run_odm() {
     [[ -n "$current_gcp" ]] || current_gcp="none"
   fi
 
+  local firma
+  firma="$(_firma_proyecto_odm "$proj_dir" "$@")"
+
   if [[ "$opt_disk" -eq 1 && "$force_odm" -eq 0 && -f "$ok_marker" ]]; then
-    local firma firma_ok
-    firma="$(_firma_proyecto_odm "$proj_dir" "$@")"
+    local firma_ok
     firma_ok="$(cat "$ok_marker" 2>/dev/null || true)"
     if [[ "$firma" == "$firma_ok" \
-       && -f "${proj_dir}/opensfm/reconstruction.json" \
-       && -f "${proj_dir}/odm_orthophoto/odm_orthophoto.tif" \
-       && -f "${proj_dir}/odm_georeferencing/odm_georeferenced_model.laz" \
-       && ( "$needs_dsm" -eq 0 || -f "${proj_dir}/odm_dem/dsm.tif" ) ]]; then
+       && -s "${proj_dir}/opensfm/reconstruction.json" \
+       && -s "${proj_dir}/odm_orthophoto/odm_orthophoto.tif" \
+       && -s "${proj_dir}/odm_georeferencing/odm_georeferenced_model.laz" \
+       && ( "$needs_dsm" -eq 0 || -s "${proj_dir}/odm_dem/dsm.tif" ) \
+       && ( "$needs_dtm" -eq 0 || -s "${proj_dir}/odm_dem/dtm.tif" ) ]]; then
+      printf '%s\n' "$firma" > "$sig_marker" || return 1
       if [[ ! -f "${proj_dir}/images.json" && -f "${proj_dir}/.raptor_images.json.bak" ]]; then
         cp -f "${proj_dir}/.raptor_images.json.bak" "${proj_dir}/images.json"
       fi
@@ -923,7 +1105,7 @@ run_odm() {
       fi
       echo "♻  ODM (${label}): firma y artefactos íntegros — reusando ${proj_dir} (RAPTOR_FORCE_ODM=1 para forzar)" \
         | tee -a "$logfile"
-      rm -f "outputs/logs/odm_${label}_substages.json"
+      rm -f "outputs/logs/odm_${label}_substages.json" "$failure_json"
       touch "$reused_flag"
       return 0
     fi
@@ -943,12 +1125,54 @@ run_odm() {
     prev_gcp="legacy_gcp"
   fi
 
-  if [[ -d "$proj_dir" && ( "$force_odm" -eq 1 || -f "$ok_marker" || -f "$purgado_marker" || -L "$purgado_marker" || "$current_camseed" != "$prev_camseed" || "$current_gcp" != "$prev_gcp" ) ]]; then
+  local phase1_mismatch=0
+  if [[ -f "$phase1_marker" ]]; then
+    local phase1_firma
+    phase1_firma="$(cat "$phase1_marker" 2>/dev/null || true)"
+    [[ "$phase1_firma" != "$firma" ]] && phase1_mismatch=1
+  fi
+
+  local has_prev_artifacts=0 _art
+  if [[ -d "$proj_dir" ]]; then
+    for _art in \
+      "$ok_marker" "$phase1_marker" "$sig_marker" \
+      "${proj_dir}/.raptor_images.json.bak" \
+      "${proj_dir}/options.json" "${proj_dir}/images.json" \
+      "${proj_dir}/img_list.txt" "${proj_dir}/cameras.json" \
+      "${proj_dir}/opensfm" "${proj_dir}/openmvs" \
+      "${proj_dir}/odm_filterpoints" "${proj_dir}/odm_meshing" \
+      "${proj_dir}/odm_texturing" "${proj_dir}/odm_texturing_25d" \
+      "${proj_dir}/odm_georeferencing" "${proj_dir}/odm_orthophoto" \
+      "${proj_dir}/odm_dem" "${proj_dir}/odm_report" \
+      "${proj_dir}/entwine_pointcloud"; do
+      if [[ -e "$_art" || -L "$_art" ]]; then
+        has_prev_artifacts=1
+        break
+      fi
+    done
+    if [[ "$has_prev_artifacts" -eq 0 ]] && compgen -G "${proj_dir}/.raptor_stage_done_*" >/dev/null 2>&1; then
+      has_prev_artifacts=1
+    fi
+  fi
+
+  local sig_mismatch=0
+  if [[ "$has_prev_artifacts" -eq 1 ]]; then
+    local prev_sig=""
+    [[ -f "$sig_marker" ]] && prev_sig="$(cat "$sig_marker" 2>/dev/null || true)"
+    [[ "$prev_sig" != "$firma" ]] && sig_mismatch=1
+  fi
+
+  if [[ -d "$proj_dir" && ( "$force_odm" -eq 1 || -f "$ok_marker" || -f "$purgado_marker" || -L "$purgado_marker" || "$current_camseed" != "$prev_camseed" || "$current_gcp" != "$prev_gcp" || "$phase1_mismatch" -eq 1 || "$sig_mismatch" -eq 1 ) ]]; then
     if [[ "$current_camseed" != "$prev_camseed" && -d "${proj_dir}/opensfm" ]]; then
       echo "📷 Semilla intrínseca cambió (${prev_camseed:0:8} → ${current_camseed:0:8}) — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
     fi
     if [[ "$current_gcp" != "$prev_gcp" && -d "${proj_dir}/opensfm" ]]; then
       echo "📍 Configuración GCP cambió (${prev_gcp:0:8} → ${current_gcp:0:8}) — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
+    fi
+    if [[ "$phase1_mismatch" -eq 1 ]]; then
+      echo "♻  ODM (${label}): firma cambió respecto a .raptor_phase1_ok — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
+    elif [[ "$sig_mismatch" -eq 1 ]]; then
+      echo "♻  ODM (${label}): firma previa ausente o distinta (.raptor_sig) — limpiando proyecto previo en ${proj_dir}" | tee -a "$logfile"
     fi
     # Garantiza .raptor_purgado en disco antes de borrar artefactos y solo lo
     # remueve al final: si la purga se interrumpe a mitad, la siguiente corrida
@@ -959,8 +1183,10 @@ run_odm() {
       rm -f "$purgado_marker" || return 1
     fi
     [[ -e "$purgado_marker" ]] || touch "$purgado_marker" || return 1
-    rm -rf "$ok_marker" "$seed_used_marker" \
+    rm -rf "$ok_marker" "$phase1_marker" "$sig_marker" "$seed_used_marker" \
+           "${proj_dir}"/.raptor_stage_done_* \
            "${proj_dir}/.raptor_images.json.bak" \
+           "${proj_dir}/options.json" \
            "${proj_dir}/images.json" "${proj_dir}/img_list.txt" "${proj_dir}/cameras.json" \
            "${proj_dir}/opensfm" "${proj_dir}/openmvs" \
            "${proj_dir}/odm_filterpoints" "${proj_dir}/odm_meshing" \
@@ -973,6 +1199,7 @@ run_odm() {
     rm -rf "$purgado_marker" || return 1
   fi
   mkdir -p "$proj_dir" || return 1
+  printf '%s\n' "$firma" > "$sig_marker" || return 1
   printf '%s\n' "$current_camseed" > "$seed_used_marker" || return 1
   if [[ "$current_gcp" != "none" ]]; then
     printf '%s\n' "$current_gcp" > "$gcp_used_marker" || return 1
@@ -989,29 +1216,112 @@ run_odm() {
     rm -f "$gcp_used_marker" "$gcp_used_json"
   fi
 
-  local tracks="${proj_dir}/opensfm/tracks.csv"
-  local tracks_bak="${proj_dir}/opensfm/.tracks.csv.bak"
-  if [[ "$opt_disk" -eq 1 && -f "${proj_dir}/opensfm/reconstruction.json" ]]; then
-    # ODM 3.6.2 --optimize-disk-space (run_opensfm.py:38,46,251-265;
-    # opendm/osfm.py:483) borra tracks.csv tras opensfm/undistort (y matches/
-    # en --fast-orthophoto 1-pass). En reintentos densos restauramos desde
-    # .tracks.csv.bak; en fast-ortho o sin respaldo válido > 10 B limpiamos opensfm/.
-    local tracks_sz=0 bak_sz=0
-    [[ -f "$tracks" ]] && tracks_sz="$(wc -c < "$tracks" 2>/dev/null || echo 0)"
-    if [[ "$tracks_sz" -le 10 ]]; then
-      [[ -f "$tracks_bak" ]] && bak_sz="$(wc -c < "$tracks_bak" 2>/dev/null || echo 0)"
-      if [[ "$fast_ortho" -eq 0 && "$bak_sz" -gt 10 ]]; then
-        cp -f "$tracks_bak" "$tracks"
+  # Conteo de fotos para protección de RAM/concurrencia en mvs_texturing (texrecon)
+  # en escenas grandes (> RAPTOR_LARGE_SCENE_PHOTOS, default 1000).
+  local photo_count=0
+  if [[ -d "${proj_dir}/images" ]]; then
+    photo_count="$(find -L "${proj_dir}/images" -maxdepth 1 -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.tif' -o -iname '*.tiff' -o -iname '*.png' \) \
+      2>/dev/null | wc -l | tr -d '[:space:]')"
+    [[ "$photo_count" =~ ^[0-9]+$ ]] || photo_count=0
+  fi
+  local large_scene_thresh="${RAPTOR_LARGE_SCENE_PHOTOS:-1000}"
+  [[ "$large_scene_thresh" =~ ^[0-9]+$ ]] || large_scene_thresh=1000
+  local is_large_scene=0
+  [[ "$fast_ortho" -eq 0 && "$photo_count" -gt "$large_scene_thresh" ]] && is_large_scene=1
+
+  # RAPTOR no exporta ni consume odm_texturing/ (solo odm_texturing_25d para la
+  # ortofoto, y _purgar_intermedios_odm borra odm_texturing/ al cerrar). En escenas
+  # grandes (> 1000 fotos), --skip-3dmodel evita construir y texturizar la malla 3D
+  # en 2a/2b/2c; RAPTOR_SKIP_3DMODEL_LARGE_SCENE=0 lo desactiva.
+  local skip_3d_flag=()
+  local skip_3d_large="${RAPTOR_SKIP_3DMODEL_LARGE_SCENE:-1}"
+  skip_3d_large="${skip_3d_large//[[:space:]]/}"
+  skip_3d_large="${skip_3d_large,,}"
+  if [[ "$is_large_scene" -eq 1 && "$use_3dmesh" -eq 0 && "$skip_3dmodel" -eq 0 \
+     && "$skip_3d_large" != "0" && "$skip_3d_large" != "false" && "$skip_3d_large" != "no" && "$skip_3d_large" != "off" ]]; then
+    skip_3dmodel=1
+    skip_3d_flag=(--skip-3dmodel)
+  fi
+
+  local tex_conc="$heavy_conc"
+  if [[ "$is_large_scene" -eq 1 ]]; then
+    local sensor_mp="${RAPTOR_SENSOR_MP:-}"
+    if [[ -z "$sensor_mp" ]]; then
+      if declare -F _odm_mp >/dev/null 2>&1; then
+        sensor_mp="$(_odm_mp "$label" 2>/dev/null || echo 12.3)"
       else
-        rm -rf "${proj_dir}/opensfm"
+        case "$label" in
+          thermal) sensor_mp="0.33" ;;
+          multispectral|dband) sensor_mp="5.0" ;;
+          *) sensor_mp="12.3" ;;
+        esac
       fi
     fi
-    # Independiente de tracks.csv (Fase 2 usa --rerun-from openmvs y no
-    # re-ejecuta opensfm, así que tracks.csv puede seguir intacto mientras
-    # mvstex ya borró undistorted/images): invalidamos *_done.txt siempre que
-    # undistorted/ esté incompleto en modo denso (incluye primary_done.txt
-    # en multi_camera).
-    if [[ "$fast_ortho" -eq 0 && -d "${proj_dir}/opensfm" ]]; then
+    local _hw_script="scripts/hardware.py"
+    [[ -f "$_hw_script" ]] || _hw_script="/app/scripts/hardware.py"
+    local _tc_out=""
+    if [[ -f "$_hw_script" ]]; then
+      _tc_out="$(python3 "$_hw_script" texturing-conc "$sensor_mp" "$photo_count" "$heavy_conc" </dev/null 2>/dev/null || true)"
+    fi
+    if [[ "$_tc_out" =~ ^[0-9]+$ && "$_tc_out" -ge 1 ]]; then
+      tex_conc="$_tc_out"
+    elif [[ -n "${RAPTOR_TEXTURING_CONCURRENCY:-}" && "${RAPTOR_TEXTURING_CONCURRENCY}" =~ ^[0-9]+$ && "${RAPTOR_TEXTURING_CONCURRENCY}" -ge 1 ]]; then
+      tex_conc="${RAPTOR_TEXTURING_CONCURRENCY}"
+    elif [[ "$heavy_conc" -gt 1 ]]; then
+      if [[ "$photo_count" -gt 1500 ]]; then
+        tex_conc=1
+      elif [[ "$heavy_conc" -gt 2 ]]; then
+        tex_conc=2
+      fi
+    fi
+  fi
+  case "${RAPTOR_ODM_RETRY_SIGNAL:-}" in
+    137|143|SIGKILL|SIGTERM)
+      if [[ "$tex_conc" -gt 1 ]]; then
+        tex_conc=$(( tex_conc / 2 ))
+        [[ "$tex_conc" -lt 1 ]] && tex_conc=1
+      fi
+      ;;
+  esac
+  [[ "$tex_conc" -gt "$heavy_conc" ]] && tex_conc="$heavy_conc"
+  [[ "$tex_conc" -lt 1 ]] && tex_conc=1
+
+  # Detección stage-aware estrictamente bajo firma verificada (.raptor_sig == firma):
+  # solo salta Fase 1 cuando .raptor_phase1_ok coincide con firma (o en 1-pass
+  # --fast-orthophoto cuando el intento previo del mismo vuelo registró Finished opensfm stage).
+  local has_gcp=0
+  [[ "$current_gcp" != "none" ]] && has_gcp=1
+  local phase1_intact=0
+  if [[ -s "${proj_dir}/opensfm/reconstruction.json" ]]; then
+    if [[ -f "$phase1_marker" && "$(cat "$phase1_marker" 2>/dev/null || true)" == "$firma" ]]; then
+      phase1_intact=1
+    elif _odm_stage_finished "opensfm" "$logfile" "$proj_dir"; then
+      phase1_intact=1
+    fi
+  fi
+
+  local resume_stage=""
+  if [[ "$phase1_intact" -eq 1 ]]; then
+    resume_stage="$(_odm_detect_resume_stage "$proj_dir" "$fast_ortho" "$needs_dsm" "$needs_dtm" "$skip_3dmodel" "$use_3dmesh" "$has_gcp" "$logfile")"
+  fi
+
+  local tracks="${proj_dir}/opensfm/tracks.csv"
+  if [[ "$resume_stage" == "needs_undistort" ]]; then
+    local tracks_sz=0
+    [[ -f "$tracks" ]] && tracks_sz="$(wc -c < "$tracks" 2>/dev/null || echo 0)"
+    if [[ "$tracks_sz" -le 10 ]]; then
+      rm -rf "${proj_dir}/opensfm"
+    elif [[ -d "${proj_dir}/opensfm/undistorted" ]]; then
+      rm -f "${proj_dir}/opensfm/undistorted/"*_done.txt
+    fi
+    resume_stage=""
+  elif [[ -z "$resume_stage" && -f "${proj_dir}/opensfm/reconstruction.json" ]]; then
+    local tracks_sz=0
+    [[ -f "$tracks" ]] && tracks_sz="$(wc -c < "$tracks" 2>/dev/null || echo 0)"
+    if [[ "$tracks_sz" -le 10 ]]; then
+      rm -rf "${proj_dir}/opensfm"
+    elif [[ "$fast_ortho" -eq 0 && -d "${proj_dir}/opensfm" ]]; then
       if [[ ! -s "${proj_dir}/opensfm/undistorted/tracks.csv" \
          || ! -d "${proj_dir}/opensfm/undistorted/images" \
          || -z "$(ls -A "${proj_dir}/opensfm/undistorted/images" 2>/dev/null || true)" ]]; then
@@ -1020,92 +1330,256 @@ run_odm() {
     fi
   fi
 
-  local opt_flag=() cam_flag=() gcp_flags=()
-  [[ "$opt_disk" -eq 1 ]] && opt_flag=(--optimize-disk-space)
+  # Si no hay etapa de reanudación certificada (resume_stage vacío), purga
+  # artefactos aguas abajo huérfanos para impedir mezclar etapas viejas o
+  # truncadas (p. ej. relanzar --fast-orthophoto con attempt=1 tras un fallo).
+  # Conserva opensfm/ intacto cuando opensfm/reconstruction.json sigue válido.
+  if [[ -z "$resume_stage" ]]; then
+    local _missing_recon=0
+    [[ ! -s "${proj_dir}/opensfm/reconstruction.json" ]] && _missing_recon=1
+    local _orphan _found_orphan=0
+    for _orphan in \
+      "${proj_dir}/openmvs" \
+      "${proj_dir}/odm_filterpoints" "${proj_dir}/odm_meshing" \
+      "${proj_dir}/odm_texturing" "${proj_dir}/odm_texturing_25d" \
+      "${proj_dir}/odm_georeferencing" "${proj_dir}/odm_dem" \
+      "${proj_dir}/odm_orthophoto" "${proj_dir}/odm_report" \
+      "${proj_dir}/entwine_pointcloud"; do
+      if [[ -e "$_orphan" || -L "$_orphan" ]]; then
+        _found_orphan=1
+        break
+      fi
+    done
+    if [[ "$_found_orphan" -eq 0 ]] && compgen -G "${proj_dir}/.raptor_stage_done_*" >/dev/null 2>&1; then
+      _found_orphan=1
+    fi
+    if [[ "$_missing_recon" -eq 1 && ( -e "${proj_dir}/cameras.json" || -L "${proj_dir}/cameras.json" || -f "$phase1_marker" ) ]]; then
+      _found_orphan=1
+    fi
+    if [[ "$_found_orphan" -eq 1 ]]; then
+      if [[ "$_missing_recon" -eq 1 ]]; then
+        echo "🧹 ODM (${label}): purgando artefactos aguas abajo huérfanos sin opensfm/reconstruction.json" | tee -a "$logfile"
+        rm -rf "$phase1_marker" "${proj_dir}/cameras.json"
+      else
+        echo "🧹 ODM (${label}): purgando artefactos aguas abajo huérfanos sin etapa de reanudación certificada" | tee -a "$logfile"
+      fi
+      rm -rf "${proj_dir}"/.raptor_stage_done_* \
+             "${proj_dir}/openmvs" \
+             "${proj_dir}/odm_filterpoints" "${proj_dir}/odm_meshing" \
+             "${proj_dir}/odm_texturing" "${proj_dir}/odm_texturing_25d" \
+             "${proj_dir}/odm_georeferencing" "${proj_dir}/odm_dem" \
+             "${proj_dir}/odm_orthophoto" "${proj_dir}/odm_report" \
+             "${proj_dir}/entwine_pointcloud"
+    fi
+  fi
+
+  local cam_flag=() gcp_flags=()
   [[ "$current_camseed" != "none" ]] && cam_flag=(--cameras "$(pwd)/${seed_file}")
   [[ "$current_gcp" != "none" ]] && gcp_flags=(--gcp "$(pwd)/${gcp_file}" --force-gps)
 
   set +e
-  local status
-  if [[ "${#gcp_flags[@]}" -eq 0 ]]; then
-    if [[ "$fast_ortho" -eq 1 ]]; then
-      _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${opt_flag[@]+"${opt_flag[@]}"}
-      status=$?
-      if [[ $status -eq 0 && "$current_camseed" != "none" ]]; then
-        _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
-      fi
+  local status=0
+  local last_stage="opensfm"
+  if [[ "$has_gcp" -eq 0 && "$fast_ortho" -eq 1 && -z "$resume_stage" ]]; then
+    # Elimina options.json antes de invocar ODM: solo lo lee run.py:find_rerun_stage()
+    # y ODM 3.6.2 muta args.cameras con *_prior, lo que dispararía cameras [changed] -> rmtree(opensfm).
+    rm -f "${proj_dir}/options.json"
+    last_stage="opensfm"
+    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"}
+    status=$?
+    if [[ $status -eq 0 && "$current_camseed" != "none" ]]; then
+      _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
+    fi
+  else
+    local phase2_start=""
+    local filter_resume=""
+    if [[ -n "$resume_stage" ]]; then
+      phase2_start="$resume_stage"
+      filter_resume="$resume_stage"
+      echo "♻  ODM (${label}): reanudando desde etapa '${phase2_start}' sin re-ejecutar OpenSfM" | tee -a "$logfile"
     else
-      # Fase 1 (--end-with opensfm) SIN --optimize-disk-space: ODM 3.6.2
-      # (run_opensfm.py:44-52,251-265; opendm/osfm.py:483) conservaría o borraría
-      # features/, matches/, tracks.csv y undistorted/ necesarias para openmvs.
-      _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" "$@" ${cam_flag[@]+"${cam_flag[@]}"} --end-with opensfm
+      # Fase 1 (--end-with opensfm) SIN --optimize-disk-space.
+      # Con GCP activo (M6) omite --skip-report en Fase 1 para generar stats/ground_control_points.json.
+      local args_phase1=()
+      if [[ "$has_gcp" -eq 1 ]]; then
+        for a in "$@"; do
+          [[ "$a" == "--skip-report" ]] && continue
+          args_phase1+=("$a")
+        done
+      else
+        args_phase1=("$@")
+      fi
+      rm -f "${proj_dir}/options.json" "${proj_dir}/.raptor_stage_done_opensfm"
+      last_stage="opensfm"
+      _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" ${args_phase1[@]+"${args_phase1[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --end-with opensfm
       status=$?
       if [[ $status -eq 0 ]]; then
         if [[ "$current_camseed" != "none" ]]; then
           _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
         fi
-        if [[ "$opt_disk" -eq 1 && -s "$tracks" ]]; then
-          cp -f "$tracks" "$tracks_bak"
+        printf '%s\n' "$firma" > "$phase1_marker"
+        touch "${proj_dir}/.raptor_stage_done_opensfm"
+        if [[ "$fast_ortho" -eq 1 && "$has_gcp" -eq 1 ]]; then
+          phase2_start="odm_georeferencing"
+          filter_resume="odm_filterpoints"
+        else
+          phase2_start="openmvs"
+          filter_resume="openmvs"
         fi
-        # Fase 2 CON --optimize-disk-space: ODM 3.6.2 purga depthmaps/scene_dense
-        # (openmvs.py:240-251), undistorted/images (mvstex.py:178-186) y
-        # filtered_point_cloud tras odm_georeferenced_model.laz (odm_georeferencing.py:279).
-        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" openmvs "$@" ${cam_flag[@]+"${cam_flag[@]}"} --rerun-from openmvs ${opt_flag[@]+"${opt_flag[@]}"}
-        status=$?
       fi
     fi
-  else
-    # Con GCP activo (M6): Fase 1 omite --skip-report para que OpenSfM genere
-    # opensfm/stats/{stats,ground_control_points}.json; Fase 2 conserva
-    # --skip-report para evitar el PDF pesado mientras odm_georeferencing
-    # consume ground_control_points.json.
-    local args_phase1=()
-    for a in "$@"; do
-      [[ "$a" == "--skip-report" ]] && continue
-      args_phase1+=("$a")
-    done
-    _odm_invocar "$name" "$light_conc" "$logfile" "$label" "" ${args_phase1[@]+"${args_phase1[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} "${gcp_flags[@]}" --end-with opensfm
-    status=$?
-    if [[ $status -eq 0 ]]; then
-      if [[ "$current_camseed" != "none" ]]; then
-        _verificar_semilla_camara "$proj_dir" "$seed_file" "$logfile"
-      fi
-      if [[ "$opt_disk" -eq 1 && -s "$tracks" ]]; then
-        cp -f "$tracks" "$tracks_bak"
-      fi
+
+    if [[ $status -eq 0 && -n "$phase2_start" ]]; then
       if [[ "$fast_ortho" -eq 1 ]]; then
-        _odm_invocar "$name" "$light_conc" "$logfile" "$label" odm_filterpoints "$@" ${cam_flag[@]+"${cam_flag[@]}"} "${gcp_flags[@]}" --rerun-from odm_georeferencing ${opt_flag[@]+"${opt_flag[@]}"}
+        rm -f "${proj_dir}/options.json"
+        last_stage="$phase2_start"
+        _odm_invocar "$name" "$light_conc" "$logfile" "$label" "$filter_resume" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
+        status=$?
+      elif [[ "$is_large_scene" -eq 1 ]]; then
+        echo "🛡  ODM (${label}): escena grande (${photo_count} fotos > ${large_scene_thresh}) — Fase 2 desde '${phase2_start}' (densa/post=${heavy_conc} hilos, mvs_texturing=${tex_conc} hilo(s) CPU/RAM${skip_3d_flag[*]:+, --skip-3dmodel})" | tee -a "$logfile"
+        if [[ "$phase2_start" == "openmvs" || "$phase2_start" == "odm_filterpoints" || "$phase2_start" == "odm_meshing" ]]; then
+          rm -f "${proj_dir}/options.json" \
+                "${proj_dir}/.raptor_stage_done_odm_meshing" \
+                "${proj_dir}/.raptor_stage_done_mvs_texturing"
+          [[ "$phase2_start" == "openmvs" ]] && rm -f "${proj_dir}/.raptor_stage_done_openmvs" "${proj_dir}/.raptor_stage_done_odm_filterpoints"
+          [[ "$phase2_start" == "odm_filterpoints" ]] && rm -f "${proj_dir}/.raptor_stage_done_odm_filterpoints"
+          last_stage="$phase2_start"
+          _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$filter_resume" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start" --end-with odm_meshing
+          status=$?
+          if [[ $status -eq 0 ]]; then
+            touch "${proj_dir}/.raptor_stage_done_openmvs" \
+                  "${proj_dir}/.raptor_stage_done_odm_filterpoints" \
+                  "${proj_dir}/.raptor_stage_done_odm_meshing"
+            if [[ "$opt_disk" -eq 1 ]]; then
+              rm -rf "${proj_dir}/opensfm/undistorted/openmvs/depthmaps" \
+                     "${proj_dir}/opensfm/undistorted/openmvs/scene_dense.mvs" \
+                     "${proj_dir}/opensfm/undistorted/openmvs/scene_dense.ply"
+            fi
+            phase2_start="mvs_texturing"
+          fi
+        fi
+        if [[ $status -eq 0 && "$phase2_start" == "mvs_texturing" ]]; then
+          rm -f "${proj_dir}/options.json" "${proj_dir}/.raptor_stage_done_mvs_texturing"
+          last_stage="mvs_texturing"
+          _odm_invocar "$name" "$tex_conc" "$logfile" "$label" mvs_texturing "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from mvs_texturing --end-with mvs_texturing
+          status=$?
+          if [[ $status -eq 0 ]]; then
+            touch "${proj_dir}/.raptor_stage_done_mvs_texturing"
+            phase2_start="odm_georeferencing"
+          fi
+        fi
+        if [[ $status -eq 0 ]]; then
+          rm -f "${proj_dir}/options.json"
+          last_stage="$phase2_start"
+          _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$phase2_start" "$@" ${skip_3d_flag[@]+"${skip_3d_flag[@]}"} ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
+          status=$?
+        fi
       else
-        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" openmvs "$@" ${cam_flag[@]+"${cam_flag[@]}"} "${gcp_flags[@]}" --rerun-from openmvs ${opt_flag[@]+"${opt_flag[@]}"}
+        rm -f "${proj_dir}/options.json"
+        last_stage="$phase2_start"
+        _odm_invocar "$name" "$heavy_conc" "$logfile" "$label" "$filter_resume" "$@" ${cam_flag[@]+"${cam_flag[@]}"} ${gcp_flags[@]+"${gcp_flags[@]}"} --rerun-from "$phase2_start"
+        status=$?
       fi
-      status=$?
     fi
   fi
   set -e
   if [[ $status -ne 0 ]]; then
-    echo ""
-    echo "❌ ODM (${label}) falló (exit $status). Log completo: ${logfile}"
-    # 137 = 128+9 (SIGKILL) y 143 = 128+15 (SIGTERM): al proceso lo MATÓ el
-    # sistema, no falló por sí solo. Sin este mensaje el usuario ve un log que
-    # termina en seco a mitad de una etapa y no tiene forma de saber por qué
-    # (fue justo el caso del bug de band alignment, ver safe_concurrency).
-    if [[ $status -eq 137 || $status -eq 143 ]]; then
-      echo ""
-      echo "   ⚠ El sistema MATÓ el proceso (señal $((status - 128))) — ODM no falló solo."
-      echo "     Casi siempre es falta de memoria. RAM disponible ahora:"
-      awk '/^MemAvailable:/ {printf "       %.1f GB de %s\n", $2/1048576, "RAM"}' /proc/meminfo 2>/dev/null || true
-      echo "     Probá bajando la concurrencia (menos hilos = menos memoria pico):"
-      echo "       docker run ... -e MAX_CONCURRENCY=4 ... raptor run"
-      echo "     Si corriste con Docker Desktop/WSL, revisá también el límite de"
-      echo "     memoria asignado a la VM (.wslconfig / Settings > Resources)."
+    local sig_name="null" sig_label="none" likely_oom="false" detected_stage="$last_stage"
+    if [[ $status -eq 137 ]]; then
+      sig_name='"SIGKILL"'; sig_label="SIGKILL"; likely_oom="true"
+    elif [[ $status -eq 143 ]]; then
+      sig_name='"SIGTERM"'; sig_label="SIGTERM"; likely_oom="true"
+    elif [[ $status -gt 128 ]]; then
+      local _sig_num=$((status - 128))
+      sig_label="SIG${_sig_num}"
+      case "$_sig_num" in
+        2)  sig_label="SIGINT" ;;
+        6)  sig_label="SIGABRT" ;;
+        9)  sig_label="SIGKILL"; likely_oom="true" ;;
+        11) sig_label="SIGSEGV" ;;
+        15) sig_label="SIGTERM"; likely_oom="true" ;;
+      esac
+      sig_name="\"${sig_label}\""
+    elif [[ $status -eq 1 && -s "$logfile" ]]; then
+      # /code/opendm/system.py atrapa SIGTERM/SIGINT y sale con os._exit(1), o
+      # ODM propaga exit 1 tras registrar la muerte por señal/OOM de un subproceso.
+      local _tail_log
+      _tail_log="$(tail -n 200 "$logfile" 2>/dev/null || true)"
+      if printf '%s\n' "$_tail_log" | grep -Eq 'Child returned 137|Child was terminated by signal 9'; then
+        sig_name='"SIGKILL"'; sig_label="SIGKILL"; likely_oom="true"
+      elif printf '%s\n' "$_tail_log" | grep -Eq 'Child returned 143|Child was terminated by signal 15|Caught TERM/INT signal|Sending TERM signal|Terminated'; then
+        sig_name='"SIGTERM"'; sig_label="SIGTERM"; likely_oom="true"
+      fi
+      if printf '%s\n' "$_tail_log" | grep -Eqi 'ran out of memory'; then
+        likely_oom="true"
+      fi
     fi
+    if [[ -s "$logfile" ]]; then
+      local _log_stage
+      _log_stage="$(LC_ALL=C awk 'match($0, /Running [A-Za-z0-9_]+ stage/) { s=substr($0, RSTART+8, RLENGTH-14) } END { if (s != "") print s }' "$logfile" 2>/dev/null || true)"
+      [[ -n "$_log_stage" ]] && detected_stage="$_log_stage"
+    fi
+    local mem_total_gb="null" mem_avail_gb="null" swap_total_gb="null" swap_free_gb="null" loadavg_str=""
+    if [[ -r /proc/meminfo ]]; then
+      local _mi
+      _mi="$(LC_ALL=C awk '
+        /^MemTotal:/     { mt = $2 / 1048576 }
+        /^MemAvailable:/ { ma = $2 / 1048576 }
+        /^SwapTotal:/    { st = $2 / 1048576 }
+        /^SwapFree:/     { sf = $2 / 1048576 }
+        END { printf "%.2f %.2f %.2f %.2f\n", mt+0, ma+0, st+0, sf+0 }
+      ' /proc/meminfo 2>/dev/null || true)"
+      if [[ -n "$_mi" ]]; then
+        read -r mem_total_gb mem_avail_gb swap_total_gb swap_free_gb <<< "$_mi"
+      fi
+    fi
+    if [[ -r /proc/loadavg ]]; then
+      loadavg_str="$(LC_ALL=C awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null || true)"
+    fi
+    local fail_ts
+    fail_ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+    local fail_tmp="${failure_json}.tmp.$$"
+    printf '{\n  "sensor": "%s",\n  "exit_code": %d,\n  "signal": %s,\n  "likely_oom": %s,\n  "stage": "%s",\n  "attempt": %d,\n  "mem_snapshot": "post_failure",\n  "mem_total_gb": %s,\n  "mem_available_gb": %s,\n  "swap_total_gb": %s,\n  "swap_free_gb": %s,\n  "loadavg": "%s",\n  "timestamp": "%s"\n}\n' \
+      "$label" "$status" "$sig_name" "$likely_oom" "$detected_stage" "$attempt" \
+      "$mem_total_gb" "$mem_avail_gb" "$swap_total_gb" "$swap_free_gb" "$loadavg_str" "$fail_ts" \
+      > "$fail_tmp" 2>/dev/null && mv -f "$fail_tmp" "$failure_json" 2>/dev/null || rm -f "$fail_tmp" 2>/dev/null || true
+    if [[ -n "${PROGRESS_FILE:-}" ]]; then
+      printf 'odm_failure\tt=%s\tsensor=%s\texit_code=%d\tsignal=%s\tlikely_oom=%s\tstage=%s\tattempt=%d\n' \
+        "$(date +%s)" "$label" "$status" "$sig_label" "$likely_oom" "$detected_stage" "$attempt" \
+        >> "$PROGRESS_FILE" 2>/dev/null || true
+    fi
+    {
+      echo ""
+      echo "❌ ODM (${label}) falló en etapa '${detected_stage}' (intento ${attempt}, exit ${status}, señal=${sig_label}, likely_oom=${likely_oom}). Log completo: ${logfile}"
+      # 137 = 128+9 (SIGKILL) y 143 = 128+15 (SIGTERM): al proceso lo MATÓ el
+      # sistema (OOM killer o earlyoom), no falló por sí solo.
+      if [[ $status -eq 137 || $status -eq 143 || "$sig_label" == "SIGKILL" || "$sig_label" == "SIGTERM" ]]; then
+        echo ""
+        echo "   ⚠ El sistema MATÓ el proceso (señal ${sig_label}) — ODM no falló solo."
+        if [[ $status -eq 143 || "$sig_label" == "SIGTERM" ]]; then
+          echo "     SIGTERM suele indicar terminación por earlyoom o cancelación externa por presión de RAM."
+        else
+          echo "     SIGKILL suele indicar OOM killer del kernel por agotamiento de memoria."
+        fi
+        echo "     Snapshot memoria (post_failure): RAM libre ${mem_avail_gb}/${mem_total_gb} GB · Swap libre ${swap_free_gb}/${swap_total_gb} GB · loadavg=${loadavg_str}"
+        echo "     Probá bajando la concurrencia (menos hilos = menos memoria pico):"
+        echo "       docker run ... -e MAX_CONCURRENCY=4 ... raptor run"
+        echo "     Si corriste con Docker Desktop/WSL, revisá también el límite de"
+        echo "     memoria asignado a la VM (.wslconfig / Settings > Resources)."
+      elif [[ $status -gt 128 ]]; then
+        echo "   ⚠ Terminado por señal ${sig_label} ($((status - 128))). RAM libre ${mem_avail_gb}/${mem_total_gb} GB · Swap libre ${swap_free_gb}/${swap_total_gb} GB · loadavg=${loadavg_str}"
+      fi
+    } | tee -a "$logfile"
     echo "─── últimas 150 líneas ───"
     tail -150 "$logfile"
     exit $status
   fi
+  rm -f "$failure_json"
+  mkdir -p "$proj_dir"
+  printf '%s\n' "$firma" > "$sig_marker"
   if [[ "$opt_disk" -eq 1 ]]; then
-    mkdir -p "$proj_dir"
-    printf '%s\n' "$(_firma_proyecto_odm "$proj_dir" "$@")" > "$ok_marker"
+    _odm_cleanup_intermediates "$proj_dir"
+    printf '%s\n' "$firma" > "$ok_marker"
     if [[ -f "${proj_dir}/images.json" ]]; then
       cp -f "${proj_dir}/images.json" "${proj_dir}/.raptor_images.json.bak"
     fi
@@ -1539,6 +2013,7 @@ ODM_ORDEN=()
 # puede esperar al pid de otro. Mismo patrón que FALLOFLAG, por lo mismo.
 # PIPELINE_HAD_FAILURE acumula para el código de salida final.
 declare -A _SENSOR_OK=()
+declare -A _SENSOR_CODE=()
 declare -A _SENSOR_WAITED=()
 PIPELINE_HAD_FAILURE=0
 _sensor_status_file() { echo "outputs/logs/.sensor_estado_${1}"; }
@@ -1546,14 +2021,42 @@ _wait_sensor() {
   local lbl="$1"
   [[ " ${ODM_ORDEN[*]:-} " == *" $lbl "* ]] || return 0
   [[ "${_SENSOR_WAITED[$lbl]:-0}" -eq 1 ]] && return 0
-  local f; f=$(_sensor_status_file "$lbl")
+  local f _code
+  f=$(_sensor_status_file "$lbl")
   while [[ ! -f "$f" ]]; do sleep 0.2; done
   _SENSOR_WAITED[$lbl]=1
-  if [[ "$(cat "$f" 2>/dev/null)" == "0" ]]; then
+  _code="$(tr -d '[:space:]' < "$f" 2>/dev/null || true)"
+  [[ "$_code" =~ ^[0-9]+$ ]] || _code=1
+  _SENSOR_CODE[$lbl]="$_code"
+  if [[ "$_code" -eq 0 ]]; then
     _SENSOR_OK[$lbl]=1
   else
     _SENSOR_OK[$lbl]=0
     PIPELINE_HAD_FAILURE=1
+  fi
+}
+_fatal_sensor_exit_code() {
+  local _lbl _c _sig_code=0 _first_nonzero=0
+  for _lbl in "${ODM_ORDEN[@]}"; do
+    _c="${_SENSOR_CODE[$_lbl]:-0}"
+    [[ "$_c" =~ ^[0-9]+$ ]] || _c=1
+    if [[ "$_c" -eq 137 ]]; then
+      echo 137
+      return 0
+    elif [[ "$_c" -eq 143 && "$_sig_code" -ne 137 ]]; then
+      _sig_code=143
+    elif [[ "$_c" -gt 128 && "$_sig_code" -eq 0 ]]; then
+      _sig_code="$_c"
+    elif [[ "$_c" -ne 0 && "$_first_nonzero" -eq 0 ]]; then
+      _first_nonzero="$_c"
+    fi
+  done
+  if [[ "$_sig_code" -ne 0 ]]; then
+    echo "$_sig_code"
+  elif [[ "$_first_nonzero" -ne 0 ]]; then
+    echo "$_first_nonzero"
+  else
+    echo 1
   fi
 }
 _dep_ok() {
@@ -1610,7 +2113,7 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
   # sensor corren en subshells separados, que no pueden ver ni modificar una
   # variable del padre entre sí.
   FALLOFLAG="outputs/logs/.odm_fallo"
-  rm -f "$FALLOFLAG" outputs/logs/.timing_*
+  rm -f "$FALLOFLAG" outputs/logs/.timing_* outputs/logs/odm_*_failure.json
 
   for _i in "${!ODM_ORDEN[@]}"; do
     _label="${ODM_ORDEN[$_i]}"
@@ -1719,8 +2222,11 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
       _ODM_REINTENTOS=2
       _odm_intento=1
       _odm_ok=0
+      _odm_last_status=0
+      _odm_retry_signal=""
       while [[ "$_odm_intento" -le "$_ODM_REINTENTOS" ]]; do
-        if (
+        set +e
+        (
           # En reintentos tras fallo transitorio (p. ej. Fase 2), evitar re-purgar
           # Fase 1 ya completada si RAPTOR_FORCE_ODM=1: .raptor_odm_ok ya fue
           # borrado en el intento 1, y si la purga falló a mitad, .raptor_purgado
@@ -1728,20 +2234,57 @@ if [[ "$SKIP_ODM" -eq 0 && "${#ODM_ORDEN[@]}" -gt 0 ]]; then
           if [[ "$_odm_intento" -gt 1 && ! -e "processing/${_odm_proj}/.raptor_odm_ok" ]]; then
             RAPTOR_FORCE_ODM=0
           fi
+          export RAPTOR_ODM_ATTEMPT="$_odm_intento"
+          export RAPTOR_ODM_RETRY_SIGNAL="$_odm_retry_signal"
           run_odm "$_label" "$_odm_proj" "$_hilos_light" "$_hilos" \
             $(_odm_args "$_label") "${HYBRID_BA_FLAG[@]}"
-        ); then
+        )
+        _odm_last_status=$?
+        set -e
+        if [[ "$_odm_last_status" -eq 0 ]]; then
           _odm_ok=1
           break
         fi
         if [[ "$_odm_intento" -lt "$_ODM_REINTENTOS" ]]; then
-          echo "⚠ ODM ${_label}: falló el intento ${_odm_intento}/${_ODM_REINTENTOS} — reintentando (posible hiccup transitorio de I/O, ver comentario arriba)"
+          _sig_lbl=""
+          if [[ "$_odm_last_status" -eq 137 ]]; then
+            _sig_lbl="SIGKILL"
+          elif [[ "$_odm_last_status" -eq 143 ]]; then
+            _sig_lbl="SIGTERM"
+          elif [[ "$_odm_last_status" -eq 1 && -s "outputs/logs/odm_${_label}_failure.json" ]]; then
+            if grep -Eq '"signal":[[:space:]]*"SIGKILL"' "outputs/logs/odm_${_label}_failure.json" 2>/dev/null; then
+              _sig_lbl="SIGKILL"
+            elif grep -Eq '"signal":[[:space:]]*"SIGTERM"' "outputs/logs/odm_${_label}_failure.json" 2>/dev/null \
+              || grep -Eq '"likely_oom":[[:space:]]*true' "outputs/logs/odm_${_label}_failure.json" 2>/dev/null; then
+              _sig_lbl="SIGTERM"
+            fi
+          fi
+          if [[ -n "$_sig_lbl" ]]; then
+            _odm_retry_signal="$_sig_lbl"
+            _prev_hilos="$_hilos"
+            _prev_hilos_light="$_hilos_light"
+            _hilos=$(( _hilos / 2 ))
+            [[ "$_hilos" -lt 1 ]] && _hilos=1
+            _hilos_light=$(( _hilos_light / 2 ))
+            [[ "$_hilos_light" -lt 1 ]] && _hilos_light=1
+            echo "⚠ ODM ${_label}: intento ${_odm_intento}/${_ODM_REINTENTOS} terminó con exit ${_odm_last_status} (${_sig_lbl}/posible OOM) — bajando concurrencia (${_prev_hilos_light}→${_hilos_light} SfM, ${_prev_hilos}→${_hilos} densa) y reintentando"
+          else
+            _odm_retry_signal=""
+            echo "⚠ ODM ${_label}: falló el intento ${_odm_intento}/${_ODM_REINTENTOS} (exit ${_odm_last_status}) — reintentando (posible hiccup transitorio de I/O, ver comentario arriba)"
+          fi
         fi
         _odm_intento=$((_odm_intento + 1))
       done
       if [[ "$_odm_ok" -eq 0 ]]; then
+        if [[ "${_odm_last_status:-1}" -eq 1 && -s "outputs/logs/odm_${_label}_failure.json" ]]; then
+          if grep -Eq '"signal":[[:space:]]*"SIGKILL"' "outputs/logs/odm_${_label}_failure.json" 2>/dev/null; then
+            _odm_last_status=137
+          elif grep -Eq '"signal":[[:space:]]*"SIGTERM"' "outputs/logs/odm_${_label}_failure.json" 2>/dev/null; then
+            _odm_last_status=143
+          fi
+        fi
         touch "$FALLOFLAG"
-        exit 1
+        exit "${_odm_last_status:-1}"
       fi
       _t1=$(date +%s)
       if [[ -f "outputs/logs/.reusado_${_label}" ]]; then
@@ -1820,7 +2363,9 @@ elif [[ "$DO_TRIM" -eq 1 ]]; then
     _SENSOR_WAITED[$_label]=1
     if wait "$pid"; then
       _SENSOR_OK[$_label]=1
+      _SENSOR_CODE[$_label]=0
     else
+      _SENSOR_CODE[$_label]=$?
       _SENSOR_OK[$_label]=0
       PIPELINE_HAD_FAILURE=1
     fi
@@ -1962,10 +2507,11 @@ for _label in "${ODM_ORDEN[@]}"; do
 done
 
 if [[ "$_ANY_SENSOR_OK" -eq 0 && ${#ODM_ORDEN[@]} -gt 0 ]]; then
+  _FATAL_EXIT="$(_fatal_sensor_exit_code)"
   echo ""
   echo "❌ ERROR FATAL: Ningún sensor completó la reconstrucción exitosamente."
   echo "   Cancelando generación de tiles y exportación."
-  exit 1
+  exit "$_FATAL_EXIT"
 fi
 
 # Refresh final de flight_quality.json tras la barrera global de _wait_sensor:

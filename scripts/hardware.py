@@ -149,6 +149,71 @@ def safe_concurrency(megapixels, ram_frac=0.8, override=None, gpu_aware=False):
     return max(1, min(cores, n))
 
 
+LARGE_SCENE_PHOTOS_DEFAULT = 1000
+
+
+def _large_scene_threshold():
+    raw = os.environ.get("RAPTOR_LARGE_SCENE_PHOTOS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return LARGE_SCENE_PHOTOS_DEFAULT
+
+
+def texturing_concurrency(megapixels, photo_count, ram_gb=None, base_conc=None, override=None):
+    """Concurrencia segura para mvs_texturing (texrecon), que corre 100% en
+    CPU/RAM (sin offload GPU) y escala su RSS con el número de fotos.
+
+    - Escenas normales (photo_count <= RAPTOR_LARGE_SCENE_PHOTOS, default 1000):
+      devuelve `base_conc` sin cambios.
+    - Escenas grandes (> umbral): calcula un límite CPU/RAM sin factor GPU,
+      acotado a <= 2 hilos en 1001..1500 fotos y 1 hilo en > 1500 fotos o
+      cuando la RAM disponible es < 48 GB (siempre >= 1 y <= base_conc).
+    - `override` / `RAPTOR_TEXTURING_CONCURRENCY` tienen precedencia manual.
+    """
+    if override is None:
+        env_ovr = os.environ.get("RAPTOR_TEXTURING_CONCURRENCY", "").strip()
+        if env_ovr:
+            try:
+                override = int(env_ovr)
+            except ValueError:
+                override = None
+    if override is not None:
+        return max(1, int(override))
+
+    cores = cpu_count()
+    avail_mb = int(float(ram_gb) * 1024) if ram_gb is not None else mem_available_mb()
+    if base_conc is None:
+        if avail_mb and avail_mb > 0:
+            mb_per_thread_base = max(512, int(float(megapixels) * 1024 / 2))
+            base_conc = max(1, min(cores, int(avail_mb * 0.8 / mb_per_thread_base)))
+        else:
+            base_conc = cores
+    else:
+        base_conc = max(1, int(base_conc))
+
+    photos = max(0, int(photo_count))
+    if photos <= _large_scene_threshold():
+        return base_conc
+
+    avail_gb = (avail_mb / 1024.0) if (avail_mb is not None and avail_mb > 0) else None
+    if photos > 1500 or (avail_gb is not None and avail_gb < 48.0):
+        scene_cap = 1
+    else:
+        scene_cap = 2
+
+    if avail_gb is None:
+        return max(1, min(base_conc, scene_cap))
+
+    # texrecon retiene vistas y atlas en RAM proporcionales al tamaño de escena.
+    scene_scale = max(1.0, photos / 500.0)
+    gb_per_thread = max(2.0, (float(megapixels) / 2.0) * scene_scale)
+    mem_conc = max(1, int((avail_gb * 0.75) / gb_per_thread))
+    return max(1, min(base_conc, cores, scene_cap, mem_conc))
+
+
 # ── Cuántos proyectos ODM caben a la vez ─────────────────────────────
 # Los proyectos de RAPTOR (rgb_odm, thermal_native_odm, multispectral_odm,
 # dband_odm) son INDEPENDIENTES: distinta carpeta fuente, distinta carpeta
@@ -999,6 +1064,11 @@ def main():
     sub.add_parser("info")
     pc = sub.add_parser("concurrency")
     pc.add_argument("megapixels", type=float)
+    tc = sub.add_parser("texturing-conc", help="concurrencia segura CPU/RAM para mvs_texturing (texrecon)")
+    tc.add_argument("megapixels", type=float)
+    tc.add_argument("photo_count", type=int)
+    tc.add_argument("base_conc", type=int, nargs="?", default=None)
+    tc.add_argument("--ram-gb", type=float, default=None)
     sl = sub.add_parser("odm-slots")
     sl.add_argument("megapixels", type=float, nargs="+", help="MP del sensor de cada proyecto ODM pendiente, en orden")
     sl.add_argument("--max-paralelo", type=int, default=None)
@@ -1038,6 +1108,8 @@ def main():
     elif args.cmd == "concurrency":
         override = os.environ.get("MAX_CONCURRENCY")
         print(safe_concurrency(args.megapixels, override=int(override) if override else None))
+    elif args.cmd == "texturing-conc":
+        print(texturing_concurrency(args.megapixels, args.photo_count, ram_gb=args.ram_gb, base_conc=args.base_conc))
     elif args.cmd == "odm-slots":
         override = os.environ.get("MAX_CONCURRENCY")
         r = odm_slots(args.megapixels, override=int(override) if override else None, max_paralelo=args.max_paralelo)

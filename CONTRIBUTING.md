@@ -22,14 +22,14 @@ The entire pipeline runs inside a single, self-contained Docker container (`rapt
 
 ### Building the Image
 
-Build the container image using the CLI helper or standard Docker:
+Build the container image using the CLI helper (recommended: automatically stages the `zenith` binary for 2.5D mode) or standard Docker:
 
 ```bash
-# Using the raptor launcher
+# Recommended: stages zenith automatically (override with ZENITH_BIN=/path/to/zenith)
 ./raptor build
 
-# Or using docker directly
-docker build -t raptor:latest .
+# Or using docker directly (requires .zenith-bin in the build context, or opt out of 2.5D):
+docker build --build-arg ALLOW_NO_ZENITH=1 -t raptor:latest .
 ```
 
 ---
